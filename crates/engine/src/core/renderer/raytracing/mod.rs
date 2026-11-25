@@ -145,12 +145,20 @@ thread_local! {
     static COLLECT_EYE: Cell<Option<Point3<f32>>> = const { Cell::new(None) };
 }
 
-/// Skinned meshes further than this from where the scene is collected
-/// get a newly posed structure only every `SKINNED_FAR_EVERY` frames (in
-/// between the last one, moved along: a stale pose in a far shadow is not
-/// seen, posing each on the CPU every frame is: zombies).
-const SKINNED_FULL_REACH: f32 = 20.0;
-const SKINNED_FAR_EVERY: u64 = 6;
+/// How often a skinned mesh gets a newly posed structure, by how far it
+/// is from where the scene is collected: every frame up close, every
+/// third frame to 20 m, every sixth beyond (in between the last one,
+/// moved along: a pose a few frames old in a shadow is not seen, posing
+/// a crowd on the CPU every frame is).
+fn skinned_every(distance: f32) -> u64 {
+    if distance < 8.0 {
+        1
+    } else if distance < 20.0 {
+        3
+    } else {
+        6
+    }
+}
 
 /// A skinned mesh in one pose: its posed positions and the structure
 /// built from them.
@@ -666,16 +674,16 @@ pub fn add_skinned(
         return;
     }
     let frame = FRAME.with(Cell::get);
-    // Far away: the last pose for a few frames.
-    let far = COLLECT_EYE.with(Cell::get).is_some_and(|eye| {
+    // Further away: the last pose for a few frames.
+    let every = COLLECT_EYE.with(Cell::get).map_or(1, |eye| {
         let at = Point3::new(transform.w.x, transform.w.y, transform.w.z);
-        (at - eye).magnitude() > SKINNED_FULL_REACH
+        skinned_every((at - eye).magnitude())
     });
     let stable = (owner, key.1);
     let mut key = key;
-    if far {
+    if every > 1 {
         if let Some((last, made)) = LAST_POSED.with(|l| l.borrow().get(&stable).copied()) {
-            if frame.saturating_sub(made) < SKINNED_FAR_EVERY && SKINNED.with(|s| s.borrow().contains_key(&last)) {
+            if frame.saturating_sub(made) < every && SKINNED.with(|s| s.borrow().contains_key(&last)) {
                 key = last;
             }
         }
