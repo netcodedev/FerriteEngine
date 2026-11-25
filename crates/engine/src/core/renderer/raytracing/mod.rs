@@ -138,7 +138,19 @@ thread_local! {
     static ATLAS: RefCell<Option<Atlas>> = const { RefCell::new(None) };
     static ALBEDO_ATLAS: RefCell<Option<Atlas>> = const { RefCell::new(None) };
     static SKINNED: RefCell<HashMap<(u64, usize), Skinned>> = RefCell::new(HashMap::new());
+    /// The last posed structure of each skinned mesh (by its model and
+    /// index), and the frame it was made in: far ones reuse it a while.
+    static LAST_POSED: RefCell<HashMap<(usize, usize), ((u64, usize), u64)>> = RefCell::new(HashMap::new());
+    /// Where the scene is collected around (`collect_view`).
+    static COLLECT_EYE: Cell<Option<Point3<f32>>> = const { Cell::new(None) };
 }
+
+/// Skinned meshes further than this from where the scene is collected
+/// get a newly posed structure only every `SKINNED_FAR_EVERY` frames (in
+/// between the last one, moved along: a stale pose in a far shadow is not
+/// seen, posing each on the CPU every frame is: zombies).
+const SKINNED_FULL_REACH: f32 = 20.0;
+const SKINNED_FAR_EVERY: u64 = 6;
 
 /// A skinned mesh in one pose: its posed positions and the structure
 /// built from them.
@@ -642,6 +654,7 @@ pub fn add_packed_runs<I: IntoIterator<Item = Matrix4<f32>>>(
 /// in `look`'s colour (the posed vertices have no UV).
 pub fn add_skinned(
     key: (u64, usize),
+    owner: usize,
     positions: impl FnOnce() -> Vec<[f32; 3]>,
     indices: Option<gfx::RawId>,
     count: u32,
@@ -653,6 +666,20 @@ pub fn add_skinned(
         return;
     }
     let frame = FRAME.with(Cell::get);
+    // Far away: the last pose for a few frames.
+    let far = COLLECT_EYE.with(Cell::get).is_some_and(|eye| {
+        let at = Point3::new(transform.w.x, transform.w.y, transform.w.z);
+        (at - eye).magnitude() > SKINNED_FULL_REACH
+    });
+    let stable = (owner, key.1);
+    let mut key = key;
+    if far {
+        if let Some((last, made)) = LAST_POSED.with(|l| l.borrow().get(&stable).copied()) {
+            if frame.saturating_sub(made) < SKINNED_FAR_EVERY && SKINNED.with(|s| s.borrow().contains_key(&last)) {
+                key = last;
+            }
+        }
+    }
     let blas = SKINNED.with(|skinned| {
         let mut skinned = skinned.borrow_mut();
         if let Some(entry) = skinned.get_mut(&key) {
@@ -680,6 +707,14 @@ pub fn add_skinned(
         let blas = gfx::Blas::new(&[geometry])?;
         let raw = blas.raw();
         skinned.insert(key, Skinned { _positions: buffer, blas, geometry, used: frame });
+        LAST_POSED.with(|l| {
+            let mut l = l.borrow_mut();
+            l.insert(stable, (key, frame));
+            // Models gone long ago.
+            if frame % 600 == 0 {
+                l.retain(|_, (_, made)| frame.saturating_sub(*made) < 600);
+            }
+        });
         Some(raw)
     });
     let Some(blas) = blas else {
@@ -747,6 +782,7 @@ pub fn add_skinned_on_gpu(
 /// metres of `eye` (horizontally), from far below to far above, so the
 /// drawing code's culling keeps it all.
 pub fn collect_view(eye: Point3<f32>, radius: f32) -> Matrix4<f32> {
+    COLLECT_EYE.with(|e| e.set(Some(eye)));
     let above = Point3::new(eye.x, eye.y + 5000.0, eye.z);
     let view = Matrix4::look_at_rh(above, eye, Vector3::unit_z());
     cgmath::ortho(-radius, radius, -radius, radius, 1.0, 10_000.0) * view

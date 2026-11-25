@@ -653,6 +653,7 @@ impl Model {
                 }
                 raytracing::add_skinned(
                     (self.pose_revision, index),
+                    self as *const Self as usize,
                     || skin_positions(&mesh.vertices, &bones),
                     indices,
                     geometry.count,
