@@ -728,6 +728,26 @@ pub fn players() -> Vec<(ClientId, PlayerState)> {
     list
 }
 
+/// Where the world has to be there (ground, houses, trees to collide
+/// with): the camera's eye in a game with a window, and on a server every
+/// player's position too (a dedicated server has no camera of its own
+/// worth following: without players, the scene camera's).
+pub fn interest_points(scene: &Scene) -> Vec<cgmath::Point3<f32>> {
+    let mut points = Vec::new();
+    let headless = crate::core::headless::is_headless();
+    if is_server() {
+        points.extend(players().into_iter().map(|(_, p)| cgmath::Point3::new(p.position[0], p.position[1], p.position[2])));
+    }
+    if !headless || points.is_empty() {
+        let eye = scene
+            .get_active_camera()
+            .map(|camera| camera.get_camera().get_eye_position())
+            .unwrap_or(cgmath::Point3::new(0.0, 0.0, 0.0));
+        points.insert(0, eye);
+    }
+    points
+}
+
 /// Whether this process is the server.
 pub fn is_server() -> bool {
     matches!(net().role, Role::Server(_))

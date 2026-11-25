@@ -101,8 +101,8 @@ pub struct Streamer<R> {
     requested: HashMap<ColumnKey, bool>,
     /// Columns whose result was taken, and whether it was in detail.
     loaded: HashMap<ColumnKey, bool>,
-    /// The column the anchor was in at the last update, and where it was.
-    anchor: Option<(ColumnKey, [f64; 2])>,
+    /// The columns the anchors were in at the last update.
+    anchor: Option<Vec<ColumnKey>>,
 }
 
 impl<R: Send + 'static> Streamer<R> {
@@ -202,29 +202,44 @@ impl<R: Send + 'static> Streamer<R> {
     /// queued (nearest first), and those out of reach are dropped. Returns
     /// the loaded columns to let go of; they count as unloaded from now on.
     pub fn update(&mut self, x: f64, z: f64) -> Vec<ColumnKey> {
-        let here = ((x / CHUNK_SIZE as f64).floor() as i32, (z / CHUNK_SIZE as f64).floor() as i32);
+        self.update_many(&[[x, z]])
+    }
+
+    /// Like `update`, around several anchors at once (a server: every
+    /// player): a column is in reach when it is near any of them, and
+    /// nearest to any of them first.
+    pub fn update_many(&mut self, anchors: &[[f64; 2]]) -> Vec<ColumnKey> {
+        let column_of = |[x, z]: [f64; 2]| ((x / CHUNK_SIZE as f64).floor() as i32, (z / CHUNK_SIZE as f64).floor() as i32);
+        let heres: Vec<ColumnKey> = anchors.iter().map(|a| column_of(*a)).collect();
         // Within a column nothing changes but the order, which is decided
-        // when the anchor enters it: no need to redo it every frame.
-        if self.anchor.is_some_and(|(column, _)| column == here) {
+        // when an anchor enters it: no need to redo it every frame.
+        if self.anchor.as_ref() == Some(&heres) {
             return Vec::new();
         }
-        self.anchor = Some((here, [x, z]));
+        self.anchor = Some(heres.clone());
+        let nearest = |column: ColumnKey| anchors.iter().map(|[x, z]| column_distance(column, *x, *z)).fold(f64::MAX, f64::min);
         let reach = (self.radius.unload / CHUNK_SIZE as f64).ceil() as i32 + 1;
         let mut wanted = HashSet::new();
         let mut pending = BinaryHeap::new();
         // Columns to (re)make, and in detail or not.
         let mut jobs: HashMap<ColumnKey, bool> = HashMap::new();
-        for dz in -reach..=reach {
-            for dx in -reach..=reach {
-                let column = (here.0 + dx, here.1 + dz);
-                let distance = column_distance(column, x, z);
-                if distance <= self.radius.load {
-                    wanted.insert(column);
-                    let detail = distance <= self.radius.detail;
-                    let have = self.loaded.get(&column).copied().max(self.requested.get(&column).copied());
-                    // Missing, or made without the detail it now needs.
-                    if have.is_none_or(|have| detail && !have) {
-                        jobs.insert(column, detail);
+        let mut seen = HashSet::new();
+        for here in &heres {
+            for dz in -reach..=reach {
+                for dx in -reach..=reach {
+                    let column = (here.0 + dx, here.1 + dz);
+                    if !seen.insert(column) {
+                        continue;
+                    }
+                    let distance = nearest(column);
+                    if distance <= self.radius.load {
+                        wanted.insert(column);
+                        let detail = distance <= self.radius.detail;
+                        let have = self.loaded.get(&column).copied().max(self.requested.get(&column).copied());
+                        // Missing, or made without the detail it now needs.
+                        if have.is_none_or(|have| detail && !have) {
+                            jobs.insert(column, detail);
+                        }
                     }
                 }
             }
@@ -234,7 +249,7 @@ impl<R: Send + 'static> Streamer<R> {
         // nothing); still wanted, a queued column keeps its place too.
         let mut unload = Vec::new();
         for &column in self.loaded.keys() {
-            if column_distance(column, x, z) > self.radius.unload {
+            if nearest(column) > self.radius.unload {
                 unload.push(column);
             }
         }
@@ -244,14 +259,14 @@ impl<R: Send + 'static> Streamer<R> {
         let mut queue = self.shared.queue.lock().unwrap();
         // Requested columns between the radii stay wanted.
         for &column in self.requested.keys() {
-            if column_distance(column, x, z) <= self.radius.unload {
+            if nearest(column) <= self.radius.unload {
                 wanted.insert(column);
             }
         }
         // Requested but not wanted any more: a worker will skip it, or its
         // result is dropped when it comes.
         self.requested.retain(|column, _| wanted.contains(column));
-        // Queued columns are ordered afresh from where the anchor is now
+        // Queued columns are ordered afresh from where the anchors are now
         // (asked for in detail if either asks for it).
         for Reverse((_, (column, detail))) in queue.pending.drain() {
             if wanted.contains(&column) {
@@ -260,7 +275,7 @@ impl<R: Send + 'static> Streamer<R> {
             }
         }
         for (column, detail) in jobs {
-            pending.push(Reverse(((column_distance(column, x, z) * 100.0) as u64, (column, detail))));
+            pending.push(Reverse(((nearest(column) * 100.0) as u64, (column, detail))));
             let asked = self.requested.entry(column).or_insert(detail);
             *asked |= detail;
         }
@@ -392,6 +407,22 @@ mod tests {
         assert_eq!(column_distance((0, 0), 64.0, 64.0), 0.0);
         assert_eq!(column_distance((1, 0), 100.0, 64.0), 28.0);
         assert_eq!(column_distance((-1, -1), 3.0, 4.0), 5.0);
+    }
+
+    #[test]
+    fn columns_around_several_anchors_load_and_go_with_them() {
+        let radius = StreamRadius { load: 200.0, unload: 300.0, detail: 0.0 };
+        let mut streamer = Streamer::new(3, radius, |column, _| column);
+        let (a, b) = ([10.0, 10.0], [5000.0, -3000.0]);
+        assert!(streamer.update_many(&[a, b]).is_empty());
+        let expected = within(200.0, a[0], a[1]) + within(200.0, b[0], b[1]);
+        let got = wait_for(&mut streamer, expected);
+        assert_eq!(got.len(), expected);
+        assert!(got.iter().all(|(c, _)| column_distance(*c, a[0], a[1]) <= 200.0 || column_distance(*c, b[0], b[1]) <= 200.0));
+        // The second anchor gone: its columns are let go, the first's stay.
+        let unload = streamer.update_many(&[a]);
+        assert_eq!(unload.len(), within(200.0, b[0], b[1]));
+        assert!(unload.iter().all(|c| column_distance(*c, b[0], b[1]) <= 200.0));
     }
 
     #[test]

@@ -741,15 +741,17 @@ impl Terrain {
     /// Follow the camera: let go of the columns it has left behind and add
     /// the chunks of those the workers have made since the last frame (for
     /// up to `UPLOAD_BUDGET`).
-    fn stream(&mut self, scene: &mut Scene, entity: &mut Entity, eye: Point3<f32>) {
+    fn stream(&mut self, scene: &mut Scene, entity: &mut Entity, anchors: &[Point3<f32>]) {
         let t0 = std::time::Instant::now();
         let _probe = StreamProbe(t0);
         let Some(streamer) = &mut self.streamer else {
             return;
         };
-        // The view distance is a graphics setting.
-        streamer.set_radius(StreamRadius::current());
-        let unload = streamer.update(eye.x as f64, eye.z as f64);
+        // The view distance is a graphics setting; a server makes only
+        // what is near its players (to collide with).
+        streamer.set_radius(if headless::is_headless() { SERVER_RADIUS } else { StreamRadius::current() });
+        let anchors: Vec<[f64; 2]> = anchors.iter().map(|p| [p.x as f64, p.z as f64]).collect();
+        let unload = streamer.update_many(&anchors);
         if !unload.is_empty() {
             let unload: HashSet<ColumnKey> = unload.into_iter().collect();
             let children = entity.get_children_mut();
@@ -1153,6 +1155,13 @@ impl Terrain {
     }
 }
 
+/// How far around its players a server loads the ground.
+const SERVER_RADIUS: StreamRadius = StreamRadius {
+    load: 220.0,
+    unload: 220.0 + crate::terrain::CHUNK_SIZE as f64,
+    detail: 220.0,
+};
+
 fn camera_eye(scene: &Scene) -> Point3<f32> {
     // Without a camera, the terrain loads around the origin.
     scene
@@ -1202,7 +1211,8 @@ impl Component for Terrain {
         // One time for the wind in all of this frame's passes.
         super::scatter::set_wind_clock(crate::core::renderer::weather::seconds());
         let eye = camera_eye(scene);
-        self.stream(scene, entity, eye);
+        let anchors = crate::core::net::interest_points(scene);
+        self.stream(scene, entity, &anchors);
         if let Some(source) = self.source.clone() {
             source.sync_scene(scene, entity, eye);
             let preparing = source.status().is_some();
