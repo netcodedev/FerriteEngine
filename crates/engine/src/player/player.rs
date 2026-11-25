@@ -37,8 +37,22 @@ pub fn load_player_model(
     asset: Option<&AssetRef>,
 ) -> Result<ModelComponent, Box<dyn std::error::Error>> {
     if let Some(asset) = asset.cloned().or_else(default_player_model) {
+        // Loaded once: every further player (other players, a game's
+        // characters made from the prefab) is an instance of it, sharing
+        // its geometry and textures (a load parses the file and uploads
+        // it all again: half a second and its memory each).
+        thread_local! {
+            static LOADED: std::cell::RefCell<std::collections::HashMap<(crate::core::assets::AssetId, Option<String>), ModelComponent>> =
+                Default::default();
+        }
+        let key = (asset.id, asset.part.clone());
+        if let Some(model) = LOADED.with(|l| l.borrow().get(&key).filter(|m| m.is_current()).map(ModelComponent::instance)) {
+            return Ok(model);
+        }
         // The asset's scale turns the file's units into metres.
-        return Ok(ModelComponent::from_asset(&asset)?);
+        let model = ModelComponent::from_asset(&asset)?;
+        LOADED.with(|l| l.borrow_mut().insert(key, model.instance()));
+        return Ok(model);
     }
     let mut model = ModelBuilder::new(PLAYER_MODEL_FILE)?.build();
     model.init();

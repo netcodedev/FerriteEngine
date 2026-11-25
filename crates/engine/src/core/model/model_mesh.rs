@@ -61,8 +61,8 @@ impl ModelMesh {
         }
         ModelMesh {
             root_bone,
-            indices,
-            vertices: mesh_vertices,
+            indices: std::rc::Rc::new(indices),
+            vertices: std::rc::Rc::new(mesh_vertices),
             vertex_array: None,
             material_index,
         }
@@ -85,8 +85,8 @@ impl ModelMesh {
 
     pub fn buffer_data(&mut self) {
         let mut vertex_array = DynamicVertexArray::<ModelMeshVertex>::new();
-        vertex_array.buffer_data(&self.vertices, &Some(self.indices.clone()));
-        self.vertex_array = Some(vertex_array);
+        vertex_array.buffer_data(&self.vertices, &Some(self.indices.as_ref().clone()));
+        self.vertex_array = Some(std::rc::Rc::new(vertex_array));
     }
 
     fn get_bone_weights(root_bone: Bone) -> Vec<Vec<(usize, f32)>> {

@@ -51,7 +51,9 @@ pub fn read_scene(path: &str) -> Result<Scene, String> {
 }
 
 pub struct Model {
-    model: Scene,
+    /// The file as assimp read it; shared by the instances of one load
+    /// (see `Model::instance`).
+    model: std::rc::Rc<Scene>,
     /// By name, in file order. Names need not be unique (a glTF mesh with
     /// several primitives, an FBX mesh split per material): lookups by
     /// name (variants, parts) take every mesh of that name.
@@ -150,10 +152,13 @@ struct ModelMeshVertex {
     color: u32,
 }
 
+/// Its geometry and GPU buffers are shared by the instances of one load
+/// (`Model::instance`); the bones are each instance's own.
+#[derive(Clone)]
 struct ModelMesh {
-    vertex_array: Option<DynamicVertexArray<ModelMeshVertex>>,
-    indices: Vec<u32>,
-    vertices: Vec<ModelMeshVertex>,
+    vertex_array: Option<std::rc::Rc<DynamicVertexArray<ModelMeshVertex>>>,
+    indices: std::rc::Rc<Vec<u32>>,
+    vertices: std::rc::Rc<Vec<ModelMeshVertex>>,
     root_bone: Option<Bone>,
     material_index: usize,
 }

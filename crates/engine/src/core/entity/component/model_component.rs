@@ -68,6 +68,28 @@ impl ModelComponent {
         })
     }
 
+    /// Another component showing the same model from the same asset,
+    /// cheaply (`Model::instance`: geometry, buffers and textures shared).
+    pub fn instance(&self) -> Self {
+        ModelComponent {
+            model: self.model.instance(),
+            param_overrides: Vec::new(),
+            source: self.source.as_ref().map(|s| Source {
+                asset: s.asset.clone(),
+                base_scale: s.base_scale,
+                revision: s.revision,
+                materials_at: s.materials_at,
+            }),
+            generation: 0,
+        }
+    }
+
+    /// Whether the asset it was loaded from is as it was then.
+    pub fn is_current(&self) -> bool {
+        let Some(source) = &self.source else { return true };
+        assets::database().get(source.asset.id).is_some_and(|entry| entry.revision == source.revision)
+    }
+
     pub fn get_model(&self) -> &Model {
         &self.model
     }

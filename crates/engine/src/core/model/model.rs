@@ -99,7 +99,7 @@ impl Model {
     /// `name` as a file's stem, maps looked for next to it in `model_dir`.
     pub(super) fn from_scene<P: Into<Point3<f32>>>(scene: Scene, name: String, model_dir: String, position: P) -> Model {
         Model {
-            model: scene,
+            model: std::rc::Rc::new(scene),
             meshes: Vec::new(),
             materials: Vec::new(),
             file_materials: Vec::new(),
@@ -121,6 +121,34 @@ impl Model {
             tally: crate::core::memory::Tally::new(&crate::core::memory::tally::MODELS),
         }
         .tallied()
+    }
+
+    /// Another model like this one, cheaply: the file, the meshes' geometry
+    /// and GPU buffers and the textures are shared, the bones, the pose and
+    /// what is drawn are its own. For many characters of one model (other
+    /// players, zombies): a load parses the file and uploads it all again.
+    pub fn instance(&self) -> Model {
+        Model {
+            model: self.model.clone(),
+            meshes: self.meshes.clone(),
+            materials: self.materials.clone(),
+            file_materials: self.file_materials.clone(),
+            shared_textures: self.shared_textures.clone(),
+            map_textures: self.map_textures.clone(),
+            prepared_images: None,
+            name: self.name.clone(),
+            model_dir: self.model_dir.clone(),
+            position: self.position,
+            scale: self.scale,
+            visible: self.visible.clone(),
+            hidden_bones: self.hidden_bones.clone(),
+            tint: self.tint,
+            bone_cache: Default::default(),
+            pose_revision: next_pose_revision(),
+            cull_bounds: self.cull_bounds,
+            motion: Default::default(),
+            tally: crate::core::memory::Tally::new(&crate::core::memory::tally::MODELS),
+        }
     }
 
     fn tallied(mut self) -> Self {
