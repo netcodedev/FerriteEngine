@@ -275,10 +275,12 @@ fn spawn(scene: &mut Scene, id: ClientId, state: &PlayerState) -> Option<()> {
             return None;
         }
     };
-    // Moved where it is told, pushing what it moves into.
+    // Moved where it is told, pushing what it moves into; one of the
+    // characters (see `collision_group::CHARACTERS`).
     if let Some(body) = entity.get_component::<RigidBody>() {
-        scene.physics_engine.rigid_bodies[body.rigid_body_handle]
-            .set_body_type(RigidBodyType::KinematicPositionBased, true);
+        let handle = body.rigid_body_handle;
+        scene.physics_engine.rigid_bodies[handle].set_body_type(RigidBodyType::KinematicPositionBased, true);
+        crate::core::physics::physics_engine::mark_character(&mut scene.physics_engine, handle);
     }
     entity.set_transient(true);
     entity.add_component(RemotePlayer {

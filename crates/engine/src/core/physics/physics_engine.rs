@@ -418,6 +418,31 @@ impl PhysicsEngine {
 /// neither it nor its body switched off (rapier marks a switched-off
 /// body's colliders only in its next step; a query before that would
 /// still hit them).
+/// Put the colliders of `body` in `collision_group::CHARACTERS` alone
+/// (meeting everything that does not leave it out).
+pub fn mark_character(physics: &mut PhysicsEngine, body: RigidBodyHandle) {
+    use rapier3d::prelude::{InteractionGroups, InteractionTestMode};
+    let Some(rb) = physics.rigid_bodies.get(body) else { return };
+    for collider in rb.colliders().to_vec() {
+        if let Some(c) = physics.colliders.get_mut(collider) {
+            // In that group alone: a filter that leaves it out leaves them out.
+            let filter = c.collision_groups().filter;
+            c.set_collision_groups(InteractionGroups::new(collision_group::CHARACTERS, filter, InteractionTestMode::And));
+        }
+    }
+}
+
+/// Collision groups the engine gives meaning to.
+pub mod collision_group {
+    use rapier3d::prelude::Group;
+
+    /// Characters moved as they are told (kinematic): the copies of other
+    /// players, a game's own (zombies). To the physics they have no end of
+    /// mass, so what must not stop dead against them (a vehicle) leaves
+    /// this group out of its filter and works out the meeting itself.
+    pub const CHARACTERS: Group = Group::GROUP_28;
+}
+
 fn solid(collider: &Collider, bodies: &RigidBodySet) -> bool {
     !collider.is_sensor()
         && collider.is_enabled()
