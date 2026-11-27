@@ -20,7 +20,10 @@ pub(crate) mod parameters;
 use std::{
     borrow::Cow,
     collections::BTreeMap,
-    sync::{Mutex, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, RwLock,
+    },
 };
 
 use cgmath::{Matrix4, Point3, Vector3};
@@ -37,6 +40,7 @@ use super::{
     },
     physics::physics_engine::PhysicsEngine,
     scene::{scene_file::ComponentData, Scene},
+    viewer::{Viewer, ViewerEntry},
 };
 
 pub use library::{
@@ -423,12 +427,14 @@ struct Entry {
     type_name: &'static str,
 }
 
-/// The scripts a game offers, by name, and its worlds (see
-/// `terrain::source::TerrainGenerator`).
+/// The scripts a game offers, by name, its worlds (see
+/// `terrain::source::TerrainGenerator`) and its viewers (see
+/// `viewer::Viewer`).
 #[derive(Default)]
 pub struct ScriptRegistry {
     scripts: BTreeMap<String, Entry>,
     terrains: BTreeMap<String, GeneratorEntry>,
+    viewers: BTreeMap<String, ViewerEntry>,
 }
 
 impl ScriptRegistry {
@@ -486,8 +492,28 @@ impl ScriptRegistry {
         self.terrains.insert(G::NAME.to_string(), GeneratorEntry::of_hashed::<G>(source_hash));
     }
 
+    /// Offer the viewer `V` to the editor. A second viewer of the same
+    /// name is logged as an error and left out.
+    pub fn register_viewer<V: Viewer>(&mut self) {
+        if self.viewers.contains_key(V::NAME) {
+            log::error!(
+                "two viewers are named '{}' (the second is {}); only the first is used. \
+                 Rename one of them.",
+                V::NAME,
+                std::any::type_name::<V>(),
+            );
+            return;
+        }
+        self.viewers.insert(V::NAME.to_string(), ViewerEntry::of::<V>());
+    }
+
     pub fn len(&self) -> usize {
         self.scripts.len()
+    }
+
+    /// How many viewers it offers.
+    pub fn viewer_count(&self) -> usize {
+        self.viewers.len()
     }
 
     /// How many worlds it offers.
@@ -503,7 +529,11 @@ impl ScriptRegistry {
 static REGISTRY: RwLock<ScriptRegistry> = RwLock::new(ScriptRegistry {
     scripts: BTreeMap::new(),
     terrains: BTreeMap::new(),
+    viewers: BTreeMap::new(),
 });
+
+/// How many times scripts were installed (see `generation`).
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Make the scripts of `registry` the ones scenes are built with,
 /// replacing all before. What the scripts before registered with
@@ -511,7 +541,14 @@ static REGISTRY: RwLock<ScriptRegistry> = RwLock::new(ScriptRegistry {
 pub fn install(registry: ScriptRegistry) {
     *REGISTRY.write().unwrap() = registry;
     crate::terrain::generators::changed();
+    GENERATION.fetch_add(1, Ordering::Relaxed);
     run_unload();
+}
+
+/// Counts the times scripts were installed. Whoever keeps something made
+/// by scripts compares it and makes the thing again.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
 }
 
 static UNLOAD: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
@@ -549,6 +586,18 @@ pub fn terrain_generator(name: &str) -> Option<GeneratorEntry> {
 /// The names of the worlds the scripts offer, sorted.
 pub fn terrain_generator_names() -> Vec<String> {
     REGISTRY.read().unwrap().terrains.keys().cloned().collect()
+}
+
+/// The viewer named `name` the loaded scripts offer. Its functions point
+/// into the scripts library that is loaded now: look it up again rather
+/// than keep it across a reload.
+pub fn viewer(name: &str) -> Option<ViewerEntry> {
+    REGISTRY.read().unwrap().viewers.get(name).cloned()
+}
+
+/// The names of every viewer, sorted.
+pub fn viewer_names() -> Vec<String> {
+    REGISTRY.read().unwrap().viewers.keys().cloned().collect()
 }
 
 /// A new component of the script `name`, from its saved parameters.
@@ -826,6 +875,100 @@ mod tests {
         assert_eq!(registry.len(), 1);
         let entry = registry.scripts.get("Spin").unwrap();
         assert_eq!(entry.type_name, std::any::type_name::<Spin>());
+    }
+
+    mod viewers {
+        use crate::core::{
+            entity::component::{Property, PropertyValue},
+            viewer::{Viewer, ViewerOutput, ViewerStat},
+        };
+
+        /// A viewer that says which one it is.
+        pub struct Plans;
+        /// Another viewer, registered first, listed second.
+        pub struct Wheels;
+        /// A second viewer named "Plans".
+        pub struct OtherPlans;
+
+        fn output(which: &str) -> ViewerOutput {
+            ViewerOutput {
+                stats: vec![ViewerStat { name: "which".into(), text: which.into(), number: None }],
+                ..Default::default()
+            }
+        }
+
+        impl Viewer for Plans {
+            const NAME: &'static str = "Plans";
+            type Settings = ();
+            fn properties(_: &()) -> Vec<Property> {
+                Vec::new()
+            }
+            fn set_property(_: &mut (), _: &str, _: PropertyValue) -> bool {
+                false
+            }
+            fn build(_: &(), _: u64) -> ViewerOutput {
+                output("first")
+            }
+        }
+
+        impl Viewer for Wheels {
+            const NAME: &'static str = "Wheels";
+            type Settings = ();
+            fn properties(_: &()) -> Vec<Property> {
+                Vec::new()
+            }
+            fn set_property(_: &mut (), _: &str, _: PropertyValue) -> bool {
+                false
+            }
+            fn build(_: &(), _: u64) -> ViewerOutput {
+                output("wheels")
+            }
+        }
+
+        impl Viewer for OtherPlans {
+            const NAME: &'static str = "Plans";
+            type Settings = ();
+            fn properties(_: &()) -> Vec<Property> {
+                Vec::new()
+            }
+            fn set_property(_: &mut (), _: &str, _: PropertyValue) -> bool {
+                false
+            }
+            fn build(_: &(), _: u64) -> ViewerOutput {
+                output("second")
+            }
+        }
+    }
+
+    #[test]
+    fn registered_viewers_are_listed_sorted_and_the_first_of_a_name_kept() {
+        let _guard = TEST_REGISTRY.lock().unwrap();
+        let mut registry = ScriptRegistry::default();
+        registry.register_viewer::<viewers::Wheels>();
+        registry.register_viewer::<viewers::Plans>();
+        registry.register_viewer::<viewers::OtherPlans>();
+        assert_eq!(registry.viewer_count(), 2);
+        install(registry);
+        assert_eq!(viewer_names(), ["Plans", "Wheels"]);
+        let plans = viewer("Plans").unwrap();
+        assert_eq!(plans.name, "Plans");
+        assert_eq!(plans.build("", 0).stats[0].text, "first");
+        assert!(viewer("Nope").is_none());
+
+        // Scripts without viewers.
+        install(ScriptRegistry::default());
+        assert!(viewer("Plans").is_none());
+        assert!(viewer_names().is_empty());
+    }
+
+    #[test]
+    fn every_install_moves_the_generation() {
+        let _guard = TEST_REGISTRY.lock().unwrap();
+        let before = generation();
+        install(registry());
+        assert_eq!(generation(), before + 1);
+        install(ScriptRegistry::default());
+        assert_eq!(generation(), before + 2);
     }
 
     /// Tests that install a registry take turns.

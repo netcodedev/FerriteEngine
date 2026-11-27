@@ -21,6 +21,7 @@ use ferrite::core::{
         scene_file::{ComponentData, EntityData, SceneFile, SceneSettings},
         Scene,
     },
+    script,
     window::Window,
 };
 use ferrite::terrain::Terrain;
@@ -332,7 +333,7 @@ impl EditorLayer {
             }
             ScriptEvent::Loaded { count } => {
                 let problems = self.scene.rebuild_scripts();
-                log::info!("Scripts reloaded ({count})");
+                log::info!("Scripts reloaded ({})", reload_summary(count, &script::viewer_names()));
                 // The scene the editor returns to after play mode is rebuilt
                 // from data on stop anyway.
                 match problems.first() {
@@ -1026,5 +1027,30 @@ fn capture_viewport(
             "height": height,
         })),
         Err(e) => BridgeResponse::err(e),
+    }
+}
+
+/// What the log says of loaded scripts: their count, and the viewers if
+/// there are any (`12; viewers: Houses`).
+fn reload_summary(count: usize, viewers: &[String]) -> String {
+    if viewers.is_empty() {
+        count.to_string()
+    } else {
+        format!("{count}; viewers: {}", viewers.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reload_line_names_the_viewers() {
+        assert_eq!(reload_summary(12, &[]), "12");
+        assert_eq!(reload_summary(12, &["Houses".to_string()]), "12; viewers: Houses");
+        assert_eq!(
+            reload_summary(3, &["Bridges".to_string(), "Houses".to_string()]),
+            "3; viewers: Bridges, Houses"
+        );
     }
 }

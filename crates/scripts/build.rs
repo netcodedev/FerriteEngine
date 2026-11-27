@@ -1,8 +1,14 @@
 //! Writes `scripts.rs`: a module for every `.rs` file in the folder named by
 //! FERRITE_SCRIPTS and for every folder in it with a `mod.rs` (whose own
 //! modules it declares as usual), and `register`, which registers every
-//! `#[derive(Script)]` struct and every `impl TerrainGenerator for ...` in
-//! those top-level files. Without the variable there are none.
+//! `#[derive(Script)]` struct, every `impl TerrainGenerator for ...` and
+//! every `impl Viewer for ...` in those top-level files. Without the
+//! variable there are none.
+//!
+//! A type is found by its line alone and named as `<module>::<Name>`
+//! (the last segment, if the line writes a path): it must be defined in
+//! the scanned file or re-exported there (`pub use view::Houses;`). Write
+//! such lines with the bare name: `impl Viewer for Houses {`.
 //!
 //! A world (`TerrainGenerator`) is registered with the hash of its
 //! scripts: its module and every top-level module it names as
@@ -75,6 +81,9 @@ fn main() {
             }
             for world in scan::terrain_generators(&source) {
                 worlds.push((module.clone(), world));
+            }
+            for viewer in scan::viewers(&source) {
+                registrations.push_str(&format!("    registry.register_viewer::<{module}::{viewer}>();\n"));
             }
         }
     }

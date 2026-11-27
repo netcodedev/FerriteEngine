@@ -559,18 +559,109 @@ fn check_gpu_reset() {
     std::process::exit(3);
 }
 
+/// A panic's message, whatever it was raised with.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(no message)".into())
+}
+
+/// A panic's message and source line, as the hook sees them.
+fn panic_info(info: &std::panic::PanicHookInfo) -> (String, String) {
+    let location = info
+        .location()
+        .map_or_else(|| "?".into(), |l| format!("{}:{}", l.file(), l.line()));
+    (location, panic_message(info.payload()))
+}
+
+thread_local! {
+    /// How many `quiet_panics` calls this thread is inside of.
+    static QUIET_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The last quiet panic's `location: message`, for `quiet_panics`.
+    static QUIET_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether a panic hook that knows of `quiet_panics` is installed.
+static QUIET_HOOK: AtomicBool = AtomicBool::new(false);
+
+/// What the panic hook does with a panic on this thread.
+#[derive(Debug, PartialEq, Eq)]
+enum PanicHandling {
+    /// Inside `quiet_panics`: kept for it, one warning logged, nothing else.
+    Quiet,
+    /// Everything: the log, the crash report, the dialog.
+    Report,
+}
+
+/// The panic hook's first step. Inside `quiet_panics` it keeps
+/// `location: message` for it and logs one warning.
+fn panic_handling(location: &str, message: &str) -> PanicHandling {
+    if QUIET_DEPTH.get() == 0 {
+        return PanicHandling::Report;
+    }
+    let text = format!("{location}: {message}");
+    log::warn!("panic caught at {text}");
+    QUIET_PANIC.set(Some(text));
+    PanicHandling::Quiet
+}
+
+/// Ends a `quiet_panics` on this thread, unwinding or not.
+struct QuietGuard;
+
+impl QuietGuard {
+    fn enter() -> Self {
+        QUIET_DEPTH.set(QUIET_DEPTH.get() + 1);
+        QuietGuard
+    }
+}
+
+impl Drop for QuietGuard {
+    fn drop(&mut self) {
+        QUIET_DEPTH.set(QUIET_DEPTH.get().saturating_sub(1));
+    }
+}
+
+/// Run `f`; a panic in it comes back as `Err` with its message and source
+/// line. While it runs, the panic hook on this thread only logs one line:
+/// no crash report, no backtrace, no dialog. For code that is expected to
+/// fail now and then and is run again at once (a viewer's build on the
+/// main thread, checked over hundreds of seeds).
+///
+/// Where `install` has not set the game's hook (tests, tools), the first
+/// call wraps the hook there is in one that does the same.
+pub fn quiet_panics<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    if !QUIET_HOOK.load(Ordering::Acquire) && !std::thread::panicking() {
+        // `take_hook` and `set_hook` are not one step: two threads could
+        // each wrap the other's; the flag lets only one through.
+        if !QUIET_HOOK.swap(true, Ordering::AcqRel) {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let (location, message) = panic_info(info);
+                if panic_handling(&location, &message) == PanicHandling::Report {
+                    previous(info);
+                }
+            }));
+        }
+    }
+    let guard = QuietGuard::enter();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    drop(guard);
+    let kept = QUIET_PANIC.take();
+    result.map_err(|payload| kept.unwrap_or_else(|| format!("?: {}", panic_message(&*payload))))
+}
+
 fn install_panic_hook() {
+    QUIET_HOOK.store(true, Ordering::Release);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let message = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "(no message)".into());
-        let location = info
-            .location()
-            .map_or_else(|| "?".into(), |l| format!("{}:{}", l.file(), l.line()));
+        let (location, message) = panic_info(info);
+        // A panic `quiet_panics` expects: no report, no backtrace, no
+        // dialog, not the hook before.
+        if panic_handling(&location, &message) == PanicHandling::Quiet {
+            return;
+        }
         let thread = std::thread::current();
         let thread = thread.name().unwrap_or("unnamed").to_owned();
         log::error!("panic in thread '{thread}' at {location}: {message}");
@@ -781,6 +872,43 @@ mod tests {
             ]
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn quiet_panics_returns_the_value_or_the_panic_with_its_line() {
+        assert_eq!(quiet_panics(|| 7), Ok(7));
+        let line = line!() + 1;
+        let err = quiet_panics(|| -> u32 { panic!("the roof fell in") }).unwrap_err();
+        assert!(err.contains("the roof fell in"), "{err}");
+        assert!(err.contains(&format!("diagnostics.rs:{line}")), "{err}");
+        // A formatted message too.
+        let err = quiet_panics(|| -> u32 { panic!("seed {}", 3) }).unwrap_err();
+        assert!(err.ends_with(": seed 3"), "{err}");
+    }
+
+    #[test]
+    fn the_hook_is_quiet_inside_the_guard_only_and_guards_nest() {
+        // The hook's decision, called as the hook would: no panic needed.
+        assert_eq!(panic_handling("a.rs:1", "outside"), PanicHandling::Report);
+        let inside = quiet_panics(|| {
+            let outer = panic_handling("a.rs:2", "inside");
+            let nested = quiet_panics(|| panic_handling("a.rs:3", "nested")).unwrap();
+            // The inner guard ended; the outer one still holds.
+            let after_nested = panic_handling("a.rs:4", "after nested");
+            (outer, nested, after_nested)
+        })
+        .unwrap();
+        assert_eq!(inside, (PanicHandling::Quiet, PanicHandling::Quiet, PanicHandling::Quiet));
+        // So a guarded panic writes no report; after the guard it does.
+        assert_eq!(panic_handling("a.rs:5", "after"), PanicHandling::Report);
+        // A panic in a nested guard ends it too.
+        let outer = quiet_panics(|| {
+            let inner = quiet_panics(|| -> () { panic!("inner") });
+            (inner.is_err(), panic_handling("a.rs:6", "still"))
+        })
+        .unwrap();
+        assert_eq!(outer, (true, PanicHandling::Quiet));
+        assert_eq!(panic_handling("a.rs:7", "out"), PanicHandling::Report);
     }
 
     #[test]

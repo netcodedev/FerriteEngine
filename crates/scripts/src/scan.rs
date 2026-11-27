@@ -42,22 +42,47 @@ pub fn folder_module_name(dir: &Path) -> Option<String> {
 }
 
 /// Names of the types in `source` that implement `TerrainGenerator` (`impl
-/// TerrainGenerator for Name`, the trait named by any path).
+/// TerrainGenerator for Name`, the trait named by any path; of a type
+/// written with a path the last segment).
 pub fn terrain_generators(source: &str) -> Vec<String> {
+    impls_of(source, "TerrainGenerator")
+}
+
+/// Names of the types in `source` that implement `Viewer` (`impl Viewer
+/// for Name`, the trait named by any path; of a type written with a path
+/// the last segment).
+pub fn viewers(source: &str) -> Vec<String> {
+    impls_of(source, "Viewer")
+}
+
+/// Names of the types in `source` for which a line `impl <trait_name> for
+/// <type>` stands, the trait named by any path. Of a type written with a
+/// path (`view::Houses`) the last segment: the generated code names it as
+/// `<module>::Houses`, so it must be defined or re-exported in the file.
+fn impls_of(source: &str, trait_name: &str) -> Vec<String> {
     let mut found = Vec::new();
     for line in source.lines().map(str::trim) {
         let Some(rest) = line.strip_prefix("impl ") else {
             continue;
         };
-        let Some((trait_name, ty)) = rest.split_once(" for ") else {
+        let Some((named, ty)) = rest.split_once(" for ") else {
             continue;
         };
-        if trait_name.trim() != "TerrainGenerator" && !trait_name.trim().ends_with("::TerrainGenerator") {
+        let named = named.trim();
+        let by_path = named
+            .strip_suffix(trait_name)
+            .is_some_and(|path| path.ends_with("::"));
+        if named != trait_name && !by_path {
             continue;
         }
-        let name: String = ty.trim().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let path: String = ty
+            .trim()
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':')
+            .collect();
+        let name = path.rsplit("::").next().unwrap_or_default();
         if !name.is_empty() {
-            found.push(name);
+            found.push(name.to_string());
         }
     }
     found
@@ -134,6 +159,24 @@ mod tests {
             // impl TerrainGenerator for Commented
         "#;
         assert_eq!(terrain_generators(source), ["Landscape", "Moon"]);
+    }
+
+    #[test]
+    fn viewers_are_found_by_their_impl() {
+        let source = r#"
+            impl Viewer for Houses {
+            impl ferrite::core::viewer::Viewer for Trees {
+            impl Viewer for view::Bridges {
+            impl Viewer for ::crate_a::deep::Roads {
+            // impl Viewer for Commented
+            /// impl Viewer for Documented
+            impl TerrainGenerator for Landscape {
+            impl HouseViewer for NotOne {
+            impl Viewer for {
+        "#;
+        assert_eq!(viewers(source), ["Houses", "Trees", "Bridges", "Roads"]);
+        // A terrain generator written with a path: its last segment too.
+        assert_eq!(terrain_generators("impl TerrainGenerator for world::Moon {"), ["Moon"]);
     }
 
     #[test]

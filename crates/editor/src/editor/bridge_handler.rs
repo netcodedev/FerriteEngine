@@ -315,6 +315,7 @@ fn status(scene: &Scene, state: &EditorState) -> serde_json::Value {
         "status_message": state.last_status(),
         "scripts_message": state.scripts_message,
         "scripts": script::names(),
+        "viewers": script::viewer_names(),
         "problems": scene.problems(),
         "has_camera": has_camera,
         "performance": state.stats.to_json(),

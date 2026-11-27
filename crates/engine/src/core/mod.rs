@@ -25,4 +25,5 @@ pub mod scene;
 pub mod script;
 pub mod utils;
 pub mod view_frustum;
+pub mod viewer;
 pub mod window;
