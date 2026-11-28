@@ -1,9 +1,11 @@
 //! The viewer workspace's left column: which viewer, the seed, the
-//! viewer's parameters (`Viewer::properties`) and its layers.
+//! viewer's parameters (`Viewer::properties`), its layers, the check over
+//! many seeds, the output's numbers and its problems.
 //!
 //! Rows are made again only when their shape changes (another viewer,
-//! other property names or options, other layers, another width); values
-//! are synced every frame, so stepping seeds keeps the focus and the
+//! other property names or options, other layers, other stat names,
+//! another problem count, a check started or finished, another width);
+//! values are synced every frame, so stepping seeds keeps the focus and the
 //! scroll position.
 
 use ferrite::core::{
@@ -12,6 +14,7 @@ use ferrite::core::{
     renderer::text::icons,
     scene::Scene,
     utils::DataSource,
+    viewer::ProblemLevel,
 };
 use ferrite_ui::ui::{
     element_handle::UIElementHandle,
@@ -33,9 +36,14 @@ use super::{
         layout::Rect,
         send, Command, Shared,
     },
-    bridge::parse_seed_text,
-    SeedStep,
+    bridge::{parse_seed_text, MAX_CHECK},
+    Check, SeedStep, ViewerState,
 };
+
+/// Seeds a check runs unless the user says otherwise.
+const DEFAULT_CHECK_COUNT: i64 = 500;
+/// The height of a row of text in the lists.
+const LINE_HEIGHT: f32 = 20.0;
 
 /// One parameter's widget source and the value last written to it.
 enum Field {
@@ -87,6 +95,11 @@ struct BuiltFor {
     viewer: String,
     rows: Vec<RowShape>,
     layers: Vec<String>,
+    stats: Vec<String>,
+    problems: usize,
+    /// The check's start and size, whether it runs, and when it does not,
+    /// how far it came: the result rows change only with these.
+    check: Option<(u64, u32, bool, u32)>,
     width: i32,
 }
 
@@ -103,6 +116,13 @@ pub struct ViewerParams {
     seed_last: (String, u64),
     /// Per layer: its checkbox and the value last written to it.
     layer_boxes: Vec<(String, DataSource<bool>, bool)>,
+    /// How many seeds the next check runs (kept across rebuilds).
+    check_count: DataSource<i64>,
+    /// The check's progress line while it runs.
+    check_progress: DataSource<String>,
+    /// The values of the Numbers rows: one per stat, then build, model and
+    /// triangles.
+    numbers: Vec<DataSource<String>>,
     built_for: Option<BuiltFor>,
 }
 
@@ -142,6 +162,9 @@ impl ViewerParams {
             seed_text: DataSource::new(String::new()),
             seed_last: (String::new(), 0),
             layer_boxes: Vec::new(),
+            check_count: DataSource::new(DEFAULT_CHECK_COUNT),
+            check_progress: DataSource::new(String::new()),
+            numbers: Vec::new(),
             built_for: None,
         }
     }
@@ -161,6 +184,9 @@ impl ViewerParams {
             viewer: v.name.clone(),
             rows: v.properties().iter().map(RowShape::of).collect(),
             layers: v.layer_names(),
+            stats: v.output.as_ref().map_or(Vec::new(), |o| o.stats.iter().map(|s| s.name.clone()).collect()),
+            problems: v.output.as_ref().map_or(0, |o| o.problems.len()),
+            check: v.check.as_ref().map(|c| (c.from, c.count, c.running, if c.running { 0 } else { c.done })),
             width: width as i32,
         }
     }
@@ -223,7 +249,141 @@ impl ViewerParams {
             }
             self.body.add_child(Box::new(section));
         }
+
+        // The check over many seeds, the numbers, the problems.
+        let check = self.check_section(width, value_w);
+        self.body.add_child(Box::new(check));
+        let numbers = self.numbers_section(built, width);
+        self.body.add_child(Box::new(numbers));
+        let problems = self.problems_section(built, width);
+        self.body.add_child(Box::new(problems));
         self.body.set_z_index(2.0);
+    }
+
+    /// Count, Check or Stop, then the progress or the result rows.
+    fn check_section(&mut self, width: f32, value_w: f32) -> Section {
+        let mut section = Section::new(tr!("viewer.section.check"), Some(icons::CHECK), width);
+        let running = self.state.borrow().viewer.check.as_ref().is_some_and(|c| c.running);
+        let state = self.state.clone();
+        let count = self.check_count.clone();
+        let mut button = Button::new(
+            Position::default(),
+            Size::new(10.0, 24.0),
+            Box::new(move |_| {
+                let mut s = state.borrow_mut();
+                let v = &mut s.viewer;
+                if v.check.as_ref().is_some_and(|c| c.running) {
+                    v.stop_check();
+                } else {
+                    let count = count.read().clamp(1, i64::from(MAX_CHECK)) as u32;
+                    let from = v.seed;
+                    v.start_check(from, count);
+                }
+            }),
+        );
+        button.set_style(if running { ButtonStyle::Secondary } else { ButtonStyle::Primary });
+        button.set_label(if running { tr!("viewer.check.stop") } else { tr!("viewer.check.run") });
+        button.fit(24.0);
+        let input = UI::input_sized(self.check_count.clone(), Size::new((value_w - button.get_size().width - 8.0).clamp(60.0, 120.0), 24.0));
+        section.add_child(Box::new(FieldRow::new(tr!("viewer.check.count"), vec![input, Box::new(button)])));
+
+        let s = self.state.borrow();
+        let Some(check) = &s.viewer.check else {
+            return section;
+        };
+        if check.running {
+            self.check_progress.write(progress(check));
+            section.add_child(Box::new(Label::bound(self.check_progress.clone(), theme::FONT_SIZE_SMALL + 0.5)));
+            return section;
+        }
+        for line in result_lines(check) {
+            let mut label = Label::new(line, theme::FONT_SIZE_SMALL + 0.5);
+            label.set_max_width(Some(width - 16.0));
+            if check.failed_total > 0 {
+                label.set_color(theme::DANGER);
+            }
+            section.add_child(Box::new(label));
+        }
+        let text_w = width - 16.0;
+        if !check.codes.is_empty() {
+            section.add_child(Box::new(Label::muted(tr!("viewer.check.codes"), theme::FONT_SIZE_SMALL)));
+            for (code, (level, count, seeds)) in &check.codes {
+                let first = seeds.first().copied();
+                let state = self.state.clone();
+                let row = ClickLabel::fixed(
+                    format!("{code}: {count}"),
+                    level_colour(*level),
+                    text_w,
+                    Box::new(move || {
+                        if let Some(seed) = first {
+                            state.borrow_mut().viewer.step_seed(SeedStep::To(seed));
+                        }
+                    }),
+                );
+                section.add_child(Box::new(row));
+            }
+        }
+        for (seed, error) in &check.failed {
+            let seed = *seed;
+            let state = self.state.clone();
+            let mut button = Button::new(
+                Position::default(),
+                Size::new(10.0, 22.0),
+                Box::new(move |_| state.borrow_mut().viewer.step_seed(SeedStep::To(seed))),
+            );
+            button.set_style(ButtonStyle::Ghost);
+            button.set_label(&cut(&format!("{seed}: {error}"), 48));
+            button.set_tooltip(tr!("viewer.check.show_tip"));
+            button.fit(22.0);
+            section.add_child(Box::new(button));
+        }
+        for (tag, values) in &check.tags {
+            let text = values.iter().map(|(value, n)| format!("{value} {n}")).collect::<Vec<_>>().join(", ");
+            let mut label = Label::muted(format!("{tag}: {text}"), theme::FONT_SIZE_SMALL);
+            label.set_max_width(Some(text_w));
+            section.add_child(Box::new(label));
+        }
+        if !check.numbers.is_empty() {
+            section.add_child(Box::new(Label::muted(tr!("viewer.check.range"), theme::FONT_SIZE_SMALL)));
+            for (name, [min, sum, max]) in &check.numbers {
+                let mean = sum / f64::from(check.done.max(1));
+                let value = Label::new(format!("{} / {} / {}", number(*min), number(mean), number(*max)), theme::FONT_SIZE_SMALL);
+                section.add_child(Box::new(FieldRow::new(name, vec![Box::new(value)])));
+            }
+        }
+        section
+    }
+
+    /// The output's stats, then the editor's own rows.
+    fn numbers_section(&mut self, built: &BuiltFor, width: f32) -> Section {
+        let mut section = Section::new(tr!("viewer.section.numbers"), Some(icons::GAUGE), width);
+        self.numbers.clear();
+        let names = built
+            .stats
+            .iter()
+            .map(String::as_str)
+            .chain([tr!("viewer.stat.build"), tr!("viewer.stat.model"), tr!("viewer.stat.triangles")]);
+        for name in names {
+            let source = DataSource::new(String::new());
+            let mut label = Label::bound(source.clone(), theme::FONT_SIZE_SMALL + 0.5);
+            label.set_max_width(Some((width - LABEL_COLUMN - 16.0).max(40.0)));
+            section.add_child(Box::new(FieldRow::new(name, vec![Box::new(label)])));
+            self.numbers.push(source);
+        }
+        section
+    }
+
+    /// One row per problem; a click on one with a page shows it there.
+    fn problems_section(&mut self, built: &BuiltFor, width: f32) -> Section {
+        let title = tr!("viewer.section.problems", count = built.problems);
+        let mut section = Section::new(&title, Some(icons::CIRCLE_ALERT), width);
+        if built.problems == 0 {
+            section.add_child(Box::new(Label::muted(tr!("viewer.no_problems"), theme::FONT_SIZE_SMALL + 0.5)));
+        }
+        for index in 0..built.problems {
+            section.add_child(Box::new(ClickLabel::problem(self.state.clone(), index, width - 16.0)));
+        }
+        section
     }
 
     /// A row for `property`.
@@ -393,6 +553,17 @@ impl ViewerParams {
             }
         }
 
+        // The check's progress and the numbers.
+        if let Some(check) = viewer.check.as_ref().filter(|c| c.running) {
+            self.check_progress.write(progress(check));
+        }
+        let values = number_values(viewer);
+        for (source, value) in self.numbers.iter().zip(values) {
+            if source.read() != value {
+                source.write(value);
+            }
+        }
+
         // The layers.
         for (name, source, last) in &mut self.layer_boxes {
             let v = source.read();
@@ -407,6 +578,163 @@ impl ViewerParams {
                 }
             }
         }
+    }
+}
+
+/// The progress line of a running check.
+fn progress(check: &Check) -> String {
+    tr!("viewer.check.progress", done = check.done, count = check.count)
+}
+
+/// The lines that say how a check that no longer runs ended. A check that
+/// stopped early with failures says so and then counts the seeds done.
+fn result_lines(check: &Check) -> Vec<String> {
+    let ms = format!("{:.0}", check.ms);
+    let mut lines = Vec::new();
+    let count = if check.stopped() {
+        lines.push(tr!("viewer.check.stopped", done = check.done, count = check.count));
+        check.done
+    } else {
+        check.count
+    };
+    if check.failed_total > 0 {
+        lines.push(tr!("viewer.check.failed", failed = check.failed_total, count = count, ms = ms));
+    } else if !check.stopped() {
+        lines.push(tr!("viewer.check.passed", count = count, ms = ms));
+    }
+    lines
+}
+
+/// The values of the Numbers rows: each stat's text, then build time,
+/// model time and triangles.
+fn number_values(viewer: &ViewerState) -> Vec<String> {
+    let mut values: Vec<String> = viewer.output.as_ref().map_or(Vec::new(), |o| o.stats.iter().map(|s| s.text.clone()).collect());
+    values.push(format!("{:.2} ms", viewer.build_ms));
+    values.push(viewer.model_ms.map_or("-".into(), |ms| format!("{ms:.2} ms")));
+    values.push(viewer.triangles.to_string());
+    values
+}
+
+/// A number as the check's range shows it: whole numbers without digits
+/// after the point, others with up to three.
+fn number(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{v:.0}")
+    } else {
+        let text = format!("{v:.3}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// `text` cut to `chars` characters with "…".
+fn cut(text: &str, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(chars.saturating_sub(1)).collect();
+    cut.push('\u{2026}');
+    cut
+}
+
+pub fn level_colour(level: ProblemLevel) -> theme::Color {
+    match level {
+        ProblemLevel::Error => theme::DANGER,
+        ProblemLevel::Warning => theme::WARNING,
+        ProblemLevel::Note => theme::TEXT_MUTED,
+    }
+}
+
+/// A line of text that does something when clicked: a problem (its text
+/// read from the output every frame) or a fixed line.
+struct ClickLabel {
+    handle: UIElementHandle,
+    offset: Offset,
+    size: Size,
+    label: Label,
+    /// The text and colour now, if they follow the state.
+    read: Option<Box<dyn Fn() -> Option<(String, theme::Color)>>>,
+    on_click: Box<dyn Fn()>,
+}
+
+impl ClickLabel {
+    fn fixed(text: String, colour: theme::Color, width: f32, on_click: Box<dyn Fn()>) -> Self {
+        let mut label = Label::new(text, theme::FONT_SIZE_SMALL + 0.5);
+        label.set_color(colour);
+        label.set_max_width(Some(width));
+        Self {
+            handle: UIElementHandle::new(),
+            offset: Offset::default(),
+            size: Size::new(width, LINE_HEIGHT),
+            label,
+            read: None,
+            on_click,
+        }
+    }
+
+    /// Problem `index` of the output: "code: text" in its level's colour;
+    /// a click shows its page centred on its point.
+    fn problem(state: super::super::Shared, index: usize, width: f32) -> Self {
+        let reader = state.clone();
+        let mut row = Self::fixed(
+            String::new(),
+            theme::TEXT,
+            width,
+            Box::new(move || {
+                state.borrow_mut().viewer.show_problem(index);
+            }),
+        );
+        row.read = Some(Box::new(move || {
+            let s = reader.borrow();
+            let problem = s.viewer.output.as_ref()?.problems.get(index)?;
+            Some((format!("{}: {}", problem.code, problem.text), level_colour(problem.level)))
+        }));
+        row
+    }
+}
+
+impl UIElement for ClickLabel {
+    fn update(&mut self, scene: &mut Scene) {
+        if let Some((text, colour)) = self.read.as_ref().and_then(|read| read()) {
+            self.label.set_text(text);
+            self.label.set_color(colour);
+        }
+        self.label.set_offset(Offset { x: self.offset.x + 4.0, y: self.offset.y + 2.0 });
+        self.label.update(scene);
+    }
+
+    fn render(&self) {
+        self.label.render();
+    }
+
+    fn handle_events(&mut self, _scene: &mut Scene, window: &mut glfw::Window, _glfw: &mut Glfw, event: &WindowEvent) -> bool {
+        if let WindowEvent::MouseButton(glfw::MouseButton::Button1, glfw::Action::Press, _) = event {
+            let (x, y) = window.get_cursor_pos();
+            let (x, y) = (x as f32, y as f32);
+            let o = self.offset;
+            if x >= o.x && x < o.x + self.size.width && y >= o.y && y < o.y + self.size.height {
+                (self.on_click)();
+                return true;
+            }
+        }
+        false
+    }
+
+    ferrite_ui::leaf_children_methods!();
+
+    fn get_handle(&self) -> &UIElementHandle {
+        &self.handle
+    }
+    fn get_offset(&self) -> &Offset {
+        &self.offset
+    }
+    fn set_offset(&mut self, offset: Offset) {
+        self.offset = offset;
+    }
+    fn get_size(&self) -> &Size {
+        &self.size
+    }
+    fn set_z_index(&mut self, z: f32) {
+        self.label.set_z_index(z + 1.0);
     }
 }
 

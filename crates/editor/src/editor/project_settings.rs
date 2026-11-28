@@ -1,6 +1,8 @@
 //! How the user arranged the editor, kept in the project file: which
 //! windows are shown, how large the panels are, how large the window is.
 
+use std::collections::BTreeMap;
+
 use ferrite::{
     core::utils::DataSource,
     serde::{Deserialize, Serialize},
@@ -30,6 +32,28 @@ pub struct EditorSettings {
     /// Window size in pixels; `None` keeps the default.
     pub window: Option<(u32, u32)>,
     pub maximized: bool,
+    /// The viewer that was open and each viewer's settings. Seed, tab,
+    /// layers and camera are kept per machine (`viewer::session`), so a
+    /// seed step does not rewrite the project file. Left out of the file
+    /// while no viewer was ever opened.
+    #[serde(skip_serializing_if = "ViewerSaved::is_empty")]
+    pub viewer: ViewerSaved,
+}
+
+/// What the project file keeps of the viewer workspace.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(crate = "ferrite::serde", default)]
+pub struct ViewerSaved {
+    /// The viewer's name; "" for none.
+    pub name: String,
+    /// Settings as RON text, per viewer name.
+    pub settings: BTreeMap<String, String>,
+}
+
+impl ViewerSaved {
+    fn is_empty(&self) -> bool {
+        self.name.is_empty() && self.settings.is_empty()
+    }
 }
 
 impl Default for EditorSettings {
@@ -47,6 +71,7 @@ impl Default for EditorSettings {
             closed_graphics_groups: Vec::new(),
             window: None,
             maximized: false,
+            viewer: ViewerSaved::default(),
         }
     }
 }
@@ -105,6 +130,7 @@ impl EditorSettings {
                 .collect(),
             window,
             maximized,
+            viewer: ViewerSaved { name: state.viewer.name.clone(), settings: state.viewer.settings.clone() },
         }
     }
 
@@ -127,6 +153,10 @@ impl EditorSettings {
                 .or_insert_with(|| DataSource::new(false))
                 .write(false);
         }
+        // Stored only: the scripts are not loaded yet, and nothing is built
+        // until the viewer is opened or asked for over MCP.
+        state.viewer.name = self.viewer.name.clone();
+        state.viewer.settings = self.viewer.settings.clone();
     }
 }
 
@@ -142,5 +172,26 @@ mod tests {
         };
         let loaded = EditorSettings::from_value(&saved.to_value());
         assert_eq!(loaded.window, Some(MIN_WINDOW));
+    }
+
+    #[test]
+    fn the_viewer_and_its_settings_survive_the_project_file() {
+        let saved = EditorSettings {
+            viewer: ViewerSaved {
+                name: "Houses".into(),
+                settings: BTreeMap::from([("Houses".into(), r#"(preset: "Terraced", note: "a \"quoted\" word")"#.into())]),
+            },
+            ..EditorSettings::default()
+        };
+        let loaded = EditorSettings::from_value(&saved.to_value());
+        assert_eq!(loaded.viewer, saved.viewer);
+    }
+
+    #[test]
+    fn a_file_without_a_viewer_reads_as_none_and_is_written_without_one() {
+        let text = ferrite::ron::to_string(&EditorSettings::default()).unwrap();
+        assert!(!text.contains("viewer"), "{text}");
+        let loaded = EditorSettings::from_value(&EditorSettings::default().to_value());
+        assert_eq!(loaded.viewer, ViewerSaved::default());
     }
 }

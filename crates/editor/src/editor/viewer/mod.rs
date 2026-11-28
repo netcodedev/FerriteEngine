@@ -13,7 +13,9 @@
 //! the entry up whenever it needs one (`Source`).
 
 pub mod bridge;
+pub mod page;
 pub mod params;
+pub mod session;
 pub mod view;
 
 use std::{
@@ -25,7 +27,7 @@ use std::{
 use ferrite::core::{
     entity::component::{Property, PropertyValue},
     script,
-    viewer::{ProblemLevel, ViewerEntry, ViewerOutput, ViewerProblem, PANIC_CODE},
+    viewer::{ProblemLevel, ViewerEntry, ViewerOutput, ViewerPage, ViewerProblem, PANIC_CODE},
 };
 
 /// The 3D tab's name over MCP (any case); a page may not be called so.
@@ -114,6 +116,19 @@ impl Orbit {
 fn radius([min, max]: [[f32; 3]; 2]) -> f32 {
     let d: f32 = (0..3).map(|i| (max[i] - min[i]).powi(2)).sum();
     d.sqrt() * 0.5
+}
+
+/// A page's view: the point at the view's centre and the zoom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageView {
+    pub centre: [f32; 2],
+    pub px_per_m: f32,
+}
+
+impl Default for PageView {
+    fn default() -> Self {
+        Self { centre: [0.0; 2], px_per_m: 40.0 }
+    }
 }
 
 pub enum SeedStep {
@@ -230,6 +245,15 @@ pub struct ViewerState {
     /// The user's layer switches: per viewer name, by layer name.
     pub layers: BTreeMap<String, BTreeMap<String, bool>>,
     pub orbit: Orbit,
+    pub page_view: PageView,
+    /// Fit the page on the next draw (only the panel knows the view's
+    /// size). The 3D fit needs no panel and is done at once.
+    pub fit_page: bool,
+    /// The page's `[min, max]` the page view was last framed for: a page
+    /// whose rectangle differs is fitted when it is drawn.
+    pub page_fitted: Option<[[f32; 2]; 2]>,
+    /// Centre the page view here on the next draw (a problem was clicked).
+    pub centre_on: Option<[f32; 2]>,
     pub check: Option<Check>,
     pub build_ms: f32,
     /// Triangles of the output's parts, counted when it is built.
@@ -247,6 +271,9 @@ pub struct ViewerState {
     /// The scripts were reloaded and the output is not yet built from the
     /// new ones.
     reloaded: bool,
+    /// The camera came from the session file: the first build keeps it
+    /// instead of fitting.
+    orbit_restored: bool,
 }
 
 impl ViewerState {
@@ -261,6 +288,10 @@ impl ViewerState {
             tab: Tab::View3d,
             layers: BTreeMap::new(),
             orbit: Orbit::start(),
+            page_view: PageView::default(),
+            fit_page: false,
+            page_fitted: None,
+            centre_on: None,
             check: None,
             build_ms: 0.0,
             triangles: 0,
@@ -270,6 +301,7 @@ impl ViewerState {
             source,
             seen_generation: (source.generation)(),
             reloaded: false,
+            orbit_restored: false,
         }
     }
 
@@ -296,6 +328,10 @@ impl ViewerState {
     /// check, sets the tab to 3D and fits the camera.
     pub fn open(&mut self, name: &str) {
         if name != self.name {
+            if !self.name.is_empty() {
+                // The restored camera was the other viewer's.
+                self.orbit_restored = false;
+            }
             self.stop_check();
             self.tab = Tab::View3d;
             self.fitted = None;
@@ -338,6 +374,13 @@ impl ViewerState {
             SeedStep::To(seed) => seed,
         };
         self.dirty = true;
+    }
+
+    /// Put the camera where it was in the last session; the next build
+    /// keeps it instead of fitting.
+    pub fn restore_orbit(&mut self, orbit: Orbit) {
+        self.orbit = orbit.sanitized();
+        self.orbit_restored = true;
     }
 
     /// The names of the output's pages.
@@ -450,12 +493,56 @@ impl ViewerState {
         output.bounds.or_else(|| parts_bounds(output))
     }
 
-    /// Frame everything: the 3D camera, at once.
+    /// Frame everything: the 3D camera now, the page on the next draw.
     pub fn fit(&mut self) {
         if let Some(bounds) = self.bounds() {
             self.orbit = self.orbit.fitted(bounds);
             self.fitted = Some(bounds);
         }
+        self.fit_page = true;
+    }
+
+    /// The page the shown tab names, with its index in the output.
+    pub fn shown_page(&self) -> Option<(usize, &ViewerPage)> {
+        let Tab::Page(name) = self.shown_tab() else {
+            return None;
+        };
+        self.output.as_ref()?.pages.iter().enumerate().find(|(_, p)| p.name == name)
+    }
+
+    /// Before the shown page is drawn in a view of `size` pixels: fit it
+    /// when asked to (`fit_page`) or when its rectangle is not the one the
+    /// view was framed for (a page shown for the first time, another
+    /// size); then centre on a clicked problem's point.
+    pub fn frame_page(&mut self, size: [f32; 2]) {
+        let Some(bounds) = self.shown_page().map(|(_, p)| [p.min, p.max]) else {
+            return;
+        };
+        if self.fit_page || self.page_fitted != Some(bounds) {
+            self.page_view = page::fitted(bounds, size);
+            self.page_fitted = Some(bounds);
+            self.fit_page = false;
+        }
+        if let Some(centre) = self.centre_on.take() {
+            self.page_view.centre = centre;
+        }
+    }
+
+    /// Show where problem `index` of the output is: its page, centred on
+    /// its point. False for a problem without a page.
+    pub fn show_problem(&mut self, index: usize) -> bool {
+        let Some(output) = &self.output else {
+            return false;
+        };
+        let Some((page, at)) = output.problems.get(index).and_then(|p| p.page) else {
+            return false;
+        };
+        let Some(name) = output.pages.get(page).map(|p| p.name.clone()) else {
+            return false;
+        };
+        self.tab = Tab::Page(name);
+        self.centre_on = Some(at);
+        true
     }
 
     /// Start checking `count` seeds from `from` with the settings shown.
@@ -564,6 +651,11 @@ impl ViewerState {
         // size keeps the camera where the user put it.
         if let Some(bounds) = self.bounds() {
             let refit = match self.fitted {
+                None if self.orbit_restored => {
+                    // Taken as fitted, so later builds compare with it.
+                    self.fitted = Some(bounds);
+                    false
+                }
                 None => true,
                 Some(last) => {
                     let (now, then) = (radius(bounds), radius(last));
@@ -574,6 +666,7 @@ impl ViewerState {
                 self.fit();
             }
         }
+        self.orbit_restored = false;
         self.revision += 1;
         self.model_ms = None;
     }
@@ -666,7 +759,7 @@ pub(crate) mod tests {
 
     use ferrite::core::{
         model::generated::MeshPart,
-        viewer::{ViewerCheck, ViewerLayer, ViewerPage, ViewerPart, ViewerStat, Viewer},
+        viewer::{ViewerCheck, ViewerLayer, ViewerPart, ViewerStat, Viewer},
     };
     use ferrite::serde::{Deserialize, Serialize};
 
@@ -1030,6 +1123,57 @@ pub(crate) mod tests {
         assert_eq!(v.tab, Tab::View3d);
         v.cycle_tab(false);
         assert_eq!(v.tab, Tab::Page("Plan".into()));
+    }
+
+    #[test]
+    fn a_page_is_fitted_when_first_shown_when_its_size_changes_and_on_fit() {
+        let mut v = ViewerState::new(source());
+        v.open("Boxes");
+        v.set_property("pages", PropertyValue::Bool(true));
+        v.build_now();
+        v.tab = Tab::Page("Plan".into());
+        // The plan is 1 x 1 m: 90 % of a 400 x 300 view is 270 px a metre.
+        v.frame_page([400.0, 300.0]);
+        assert_eq!(v.page_view, PageView { centre: [0.5, 0.5], px_per_m: 270.0 });
+        // A pan is kept while the page keeps its size.
+        v.page_view.centre = [3.0, 3.0];
+        v.step_seed(SeedStep::Next);
+        v.build_now();
+        v.frame_page([400.0, 300.0]);
+        assert_eq!(v.page_view.centre, [3.0, 3.0]);
+        // Fit frames it again.
+        v.fit();
+        assert!(v.fit_page);
+        v.frame_page([400.0, 300.0]);
+        assert_eq!(v.page_view.centre, [0.5, 0.5]);
+        assert!(!v.fit_page);
+    }
+
+    #[test]
+    fn a_click_on_a_problem_shows_its_page_centred_on_it() {
+        let mut v = ViewerState::new(source());
+        v.open("Boxes");
+        let output = ViewerOutput {
+            pages: vec![
+                ViewerPage { name: "One".into(), max: [10.0, 10.0], ..Default::default() },
+                ViewerPage { name: "Two".into(), max: [10.0, 10.0], ..Default::default() },
+            ],
+            problems: vec![
+                ViewerProblem { level: ProblemLevel::Error, code: "a".into(), text: "no page".into(), page: None, point: Some([0.0; 3]) },
+                ViewerProblem { level: ProblemLevel::Note, code: "b".into(), text: "on two".into(), page: Some((1, [7.0, 2.0])), point: None },
+            ],
+            ..Default::default()
+        };
+        v.output = Some(Rc::new(output));
+        assert!(!v.show_problem(0));
+        assert!(!v.show_problem(5));
+        assert_eq!(v.tab, Tab::View3d);
+        assert!(v.show_problem(1));
+        assert_eq!(v.shown_tab(), Tab::Page("Two".into()));
+        assert_eq!(v.shown_page().unwrap().0, 1);
+        v.frame_page([400.0, 300.0]);
+        assert_eq!(v.page_view.centre, [7.0, 2.0]);
+        assert!(v.centre_on.is_none());
     }
 
     #[test]

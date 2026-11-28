@@ -55,7 +55,7 @@ use crate::editor::{
     titlebar::TitleBar,
     toggle_window::ToggleWindow,
     toolbar::Toolbar,
-    viewer::{params::ViewerParams, view::ViewerView},
+    viewer::{params::ViewerParams, session::Session, view::ViewerView},
     viewport::{Viewport, ViewportAction},
     Command, EditorState, EntityTemplate, Mode, Shared, Workspace,
 };
@@ -109,6 +109,9 @@ pub(crate) struct EditorLayer {
     project: Project,
     /// The arrangement last saved to the project file.
     saved_settings: EditorSettings,
+    /// What the viewer showed when it was last written to this machine's
+    /// session file (`viewer::session`).
+    saved_session: Session,
     settings_checked: Instant,
     /// Window size and state, as last seen by an event (the window is only
     /// reachable there).
@@ -128,6 +131,9 @@ impl EditorLayer {
             settings.apply(&mut state);
             state.project_name = project.name().to_string();
         }
+        // Seed, tab, layers and camera of the viewer, kept per machine.
+        let session = Session::load(project.dir());
+        session.apply(&mut state.borrow_mut().viewer);
         for problem in &prepared.asset_problems {
             log::warn!("assets: {problem}");
         }
@@ -179,6 +185,7 @@ impl EditorLayer {
             file_dialog: None,
             project,
             saved_settings: settings,
+            saved_session: session,
             settings_checked: Instant::now(),
             window_state: None,
             window_restored: false,
@@ -303,6 +310,15 @@ impl EditorLayer {
                 log::warn!("could not save the project: {e}");
             }
             self.saved_settings = settings;
+        }
+        // The viewer's seed, tab and camera go to this machine's file, not
+        // the project's.
+        let session = Session::capture(&self.state.borrow().viewer);
+        if session != self.saved_session {
+            if let Err(e) = session.save(self.project.dir()) {
+                log::warn!("could not save the viewer's session: {e}");
+            }
+            self.saved_session = session;
         }
         // The graphics panel changes the project's part and the player's
         // choice (this machine's file) as the user goes.

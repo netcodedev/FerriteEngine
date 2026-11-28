@@ -1,7 +1,12 @@
 //! The viewer workspace's main area: a header with the title, one button
 //! per tab and Fit; below it the 3D view of the output's parts (opaque
-//! ones first, then the see-through ones over them) with its orbit camera;
-//! below that a line of hints.
+//! ones first, then the see-through ones over them) with its orbit camera,
+//! or a page (`page`) with its rects, lines and labels; below that a line
+//! of hints.
+//!
+//! Both are drawn in `render`, not `render_overlay`: the page's rects and
+//! lines are drawn without a depth test and would otherwise paint over an
+//! open toolbar menu, whose overlay comes later.
 //!
 //! The model of the parts is made in `update` when the output's revision
 //! moved, never while drawing. It lives in a thread-local and is freed in
@@ -18,7 +23,7 @@ use ferrite::core::{
         line::{Line, LineRenderer},
         pbr::Lighting,
         plane::{Plane, PlaneBuilder},
-        text::{icons, Text},
+        text::{icons, Fonts, Text},
     },
     scene::Scene,
     viewer::ViewerOutput,
@@ -30,7 +35,7 @@ use ferrite_ui::ui::{
 };
 use glfw::{Action, Glfw, Modifiers, MouseButton, WindowEvent};
 
-use super::{super::layout::Rect, Tab};
+use super::{page, super::layout::Rect, Tab};
 use crate::editor::Shared;
 
 const HEADER_HEIGHT: f32 = 36.0;
@@ -74,6 +79,19 @@ pub struct ViewerView {
     /// The revision the model was made for.
     model_revision: Option<u64>,
     drag: Option<(Drag, f32, f32)>,
+    /// The page's background, also its clip rectangle.
+    page_bg: Plane,
+    /// One plane per rect of the shown page, reused; `rects_used` are drawn.
+    rects: Vec<Plane>,
+    rects_used: usize,
+    /// The page's lines in window pixels, by colour, and the crosses at
+    /// its problems.
+    page_lines: Vec<(Vec<Line>, Vector3<f32>)>,
+    page_crosses: Vec<Line>,
+    /// One text per label of the shown page, reused; the shown ones are
+    /// listed by index in `labels_shown`.
+    labels: Vec<Text>,
+    labels_shown: Vec<usize>,
 }
 
 /// A part's colour as `Model::set_material_color` takes it: sRGB, each
@@ -113,6 +131,13 @@ impl ViewerView {
             fit,
             model_revision: None,
             drag: None,
+            page_bg: PlaneBuilder::new().color(theme::BG_FIELD).build(),
+            rects: Vec::new(),
+            rects_used: 0,
+            page_lines: Vec::new(),
+            page_crosses: Vec::new(),
+            labels: Vec::new(),
+            labels_shown: Vec::new(),
         }
     }
 
@@ -176,6 +201,89 @@ impl ViewerView {
 
     fn widgets(&self) -> impl Iterator<Item = &Button> {
         self.tabs.iter().chain(std::iter::once(&self.fit))
+    }
+
+    /// Lay out the shown page in `view`: frame it, place its rects and
+    /// labels, map its lines and problem crosses to window pixels.
+    fn update_page(&mut self, view: Rect) {
+        self.page_bg.set_position(Position::new(view.x, view.y, Z));
+        self.page_bg.set_size(Size::new(view.w, view.h));
+        self.rects_used = 0;
+        self.page_lines.clear();
+        self.page_crosses.clear();
+        self.labels_shown.clear();
+        let mut state = self.state.borrow_mut();
+        state.viewer.frame_page([view.w, view.h]);
+        let v = &state.viewer;
+        let Some((index, page_data)) = v.shown_page() else {
+            return;
+        };
+        let pv = v.page_view;
+        for (i, r) in page_data.rects.iter().enumerate() {
+            if self.rects.len() <= i {
+                self.rects.push(PlaneBuilder::new().build());
+            }
+            let (a, b) = (page::to_px(pv, view, r.min), page::to_px(pv, view, r.max));
+            let plane = &mut self.rects[i];
+            plane.set_position(Position::new(a[0].min(b[0]), a[1].min(b[1]), Z + 0.25));
+            plane.set_size(Size::new((b[0] - a[0]).abs(), (b[1] - a[1]).abs()));
+            let [cr, cg, cb, ca] = r.colour;
+            plane.set_color((cr as f32 / 255.0, cg as f32 / 255.0, cb as f32 / 255.0, ca as f32 / 255.0));
+            self.rects_used = i + 1;
+        }
+        self.page_lines = page::page_lines(page_data, pv, view).into_iter().map(|(lines, c)| (lines, colour3(c))).collect();
+        for (i, label) in page_data.labels.iter().enumerate() {
+            if self.labels.len() <= i {
+                self.labels.push(theme::text("", theme::FONT_SIZE, theme::TEXT));
+            }
+            let text = &mut self.labels[i];
+            let size = if label.small { theme::FONT_SIZE_SMALL } else { theme::FONT_SIZE };
+            text.set_font(Fonts::Inter, size);
+            text.set_content(&label.text);
+            let [cr, cg, cb] = label.colour;
+            text.set_color((cr as f32 / 255.0, cg as f32 / 255.0, cb as f32 / 255.0, 1.0));
+            let width = text.measure_width();
+            if !page::label_fits(width, label.fits, pv.px_per_m) {
+                continue;
+            }
+            let at = page::to_px(pv, view, label.at);
+            text.prepare_render_at(Position::new(at[0] - width * 0.5, at[1] - text.line_height() * 0.5, Z + 1.0));
+            self.labels_shown.push(i);
+        }
+        if let Some(output) = &v.output {
+            for problem in &output.problems {
+                if let Some((page_index, at)) = problem.page {
+                    if page_index == index {
+                        self.page_crosses.extend(page::cross_px(page::to_px(pv, view, at)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The shown page, drawn in window pixels and clipped to `view`.
+    fn render_page(&self, window: (f32, f32)) {
+        self.page_bg.render();
+        ferrite_ui::ui::clip::push(&self.page_bg);
+        // Rects in the order listed, a later one over an earlier one: no
+        // depth test (a room at the footprint's z would fail it).
+        let before = ferrite::core::gfx::pass_overrides();
+        ferrite::core::gfx::set_pass_overrides(ferrite::core::gfx::PassOverrides { depth_ignored: true, ..before });
+        Plane::render_all(&self.rects[..self.rects_used]);
+        ferrite::core::gfx::set_pass_overrides(before);
+        let ortho: Matrix4<f32> = cgmath::ortho(0.0, window.0, window.1, 0.0, -100.0, 100.0);
+        for (lines, colour) in &self.page_lines {
+            if !lines.is_empty() {
+                LineRenderer::render_lines(&ortho, lines, *colour, true);
+            }
+        }
+        for &i in &self.labels_shown {
+            self.labels[i].render();
+        }
+        if !self.page_crosses.is_empty() {
+            LineRenderer::render_lines(&ortho, &self.page_crosses, Vector3::new(0.95, 0.3, 0.3), true);
+        }
+        ferrite_ui::ui::clip::pop(&self.page_bg);
     }
 
     fn render_3d(&self, view: Rect) {
@@ -314,12 +422,15 @@ impl UIElement for ViewerView {
         }
         let fit_w = self.fit.get_size().width;
         self.fit.set_offset(Offset { x: r.x + r.w - 8.0 - fit_w, y: by });
-        self.hint.set_content(match tab {
+        self.hint.set_content(match &tab {
             Tab::View3d => tr!("viewer.hint.3d"),
             Tab::Page(_) => tr!("viewer.hint.page"),
         });
         let v = self.view_rect();
         self.hint.prepare_render_at(Position::new(v.x + 8.0, v.y + v.h + 3.0, Z + 1.0));
+        if matches!(tab, Tab::Page(_)) {
+            self.update_page(v);
+        }
         for button in self.widgets_mut() {
             button.update(scene);
         }
@@ -344,6 +455,9 @@ impl UIElement for ViewerView {
             self.render_3d(view);
         }
         ferrite::core::gfx::end_region(ferrite::core::gfx::Rect::sized(window_w as u32, window_h as u32));
+        if tab != Tab::View3d {
+            self.render_page((window_w, window_h));
+        }
     }
 
     fn render_overlay(&self) {
@@ -386,12 +500,12 @@ impl UIElement for ViewerView {
                 let (x, y) = (*x as f32, *y as f32);
                 let (dx, dy) = (x - lx, y - ly);
                 self.drag = Some((kind, x, y));
+                let mut state = self.state.borrow_mut();
                 if page {
-                    // Taken, but a page is not moved by dragging yet:
-                    // drawing pages is stage E3 of the plan.
+                    // Any drag pans a page.
+                    state.viewer.page_view = page::panned(state.viewer.page_view, dx, dy);
                     return true;
                 }
-                let mut state = self.state.borrow_mut();
                 let orbit = &mut state.viewer.orbit;
                 match kind {
                     Drag::Turn => {
@@ -419,8 +533,11 @@ impl UIElement for ViewerView {
                 if !view.contains(x as f32, y as f32) {
                     return false;
                 }
-                if !page {
-                    let mut state = self.state.borrow_mut();
+                let mut state = self.state.borrow_mut();
+                if page {
+                    let v = &mut state.viewer;
+                    v.page_view = page::zoomed(v.page_view, view, [x as f32, y as f32], *dy as f32);
+                } else {
                     let orbit = &mut state.viewer.orbit;
                     orbit.distance *= ZOOM_STEP.powf(*dy as f32);
                     *orbit = orbit.sanitized();
