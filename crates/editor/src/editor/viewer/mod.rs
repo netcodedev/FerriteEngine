@@ -910,7 +910,7 @@ pub(crate) mod tests {
             mesh.positions.push([x, y, z]);
         }
         mesh.triangles = vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
-        ViewerPart { name: name.into(), layer: layer.into(), mesh, colour: [128, 128, 128], opacity }
+        ViewerPart { name: name.into(), layer: layer.into(), mesh, colour: [128, 128, 128], opacity, material: None }
     }
 
     impl Viewer for Boxes {

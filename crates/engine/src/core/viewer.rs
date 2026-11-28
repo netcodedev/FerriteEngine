@@ -105,6 +105,11 @@ pub struct ViewerPart {
     /// part, showing what lies behind it. Use few different values: the
     /// editor draws the parts of each value together.
     pub opacity: u8,
+    /// A material asset to draw it with: its source path, project relative
+    /// (`assets/materials/brick.material.ron`). `None`, or a path that is
+    /// not a material asset: `colour` alone. The mesh's UVs are in metres,
+    /// so a material's texture repeats as its own UV scale says.
+    pub material: Option<String>,
 }
 
 #[derive(Debug, Clone)]
