@@ -118,6 +118,16 @@ passes to the editor (`CARGO_MANIFEST_DIR`, `CARGO_PKG_*`, …) used to reach
 the nested build and make a dependency's build script rerun, which rebuilt
 the engine; they are now removed before building.
 
+## Viewers
+
+A script can also offer the editor a *viewer*: a type with
+`impl Viewer for Name {` (`ferrite::core::viewer`) whose `build` turns
+settings and a seed into plain data (meshes in layers, 2D pages, numbers,
+problems). The editor lists it in the Viewers menu and shows it in its
+viewer workspace, with a check of the result over many seeds; after a
+reload it builds the same seed again from the new code. The tool
+`editor_viewer` drives it. See [viewers.md](viewers.md).
+
 ## Running without the editor
 
 - `cargo run -p ferrite-server -- <project>` plays the project's startup

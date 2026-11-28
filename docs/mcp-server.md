@@ -77,7 +77,7 @@ saves. Use the `editor_*` tools for it, or open another scene first.
 
 | Tool | |
 | --- | --- |
-| `editor_status` | Mode, open scene, unsaved changes, selection, last status message, last script build message, loaded scripts, components that could not be built, whether there is a camera |
+| `editor_status` | Mode, open scene, unsaved changes, selection, last status message, last script build message, loaded scripts, the viewers they offer, components that could not be built, whether there is a camera |
 | `editor_list_entities` / `editor_get_entity` | Entities with their components and properties |
 | `editor_add_entity` / `editor_remove_entity` / `editor_move_entity` / `editor_rename_entity` | Entities |
 | `editor_select` | Select an entity (the inspector shows it) |
@@ -95,6 +95,7 @@ saves. Use the `editor_*` tools for it, or open another scene first.
 | `editor_asset_create` | New `material`, `material_graph` or `scatter_graph` in a folder below `assets/` |
 | `editor_folder_create` | New folder below `assets/` |
 | `editor_folder_delete` | Move a folder with its assets to the trash; without `confirm: true` only lists what would go |
+| `editor_viewer` | Drive the viewer workspace ([viewers.md](viewers.md)) and read it: open a viewer, `set` its properties, `seed` or `step`, switch `layers`, `view` a page or 3D, `fit`, place the orbit `camera`, start, stop or read a `check` over many seeds, `texts`. Answers with properties, pages, layers, camera, bounds, stats, problems and the check. Switches to the workspace only for requests that change what is shown (`show` overrides); not in play mode |
 | `viewport_screenshot` | The viewport or window as an image; scaled to 1280 px across unless `max_width` says otherwise (0: full size); PNG or JPEG |
 | `editor_agent_control` | Tell the user an agent is at the controls (`active: true`, with a `note`) or gave them back (`active: false`). The editor shows a sign beside play/stop and frames the viewport. Call it before moving the camera, flying, playing or taking a series of screenshots, and switch it off when done; it ends by itself after a minute without requests |
 
