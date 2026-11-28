@@ -478,6 +478,63 @@ pub fn catalog() -> Vec<Tool> {
             &[],
         ),
         tool(
+            "editor_viewer",
+            "Drive the viewer workspace, where the scripts' viewers (editor_status lists them under \
+             viewers) show what they build for settings and a seed, and read what it shows. Switch \
+             editor_agent_control on first: a request that opens a viewer or changes what is shown \
+             switches the workspace the user is looking at. Applied in this order: viewer (open it; \
+             left out: the one open, or the only one there is), set (property name -> value: number, \
+             true/false or text; an action is pressed with true), seed (decimal or 0x text, or a whole \
+             number up to 2^53), step (next, previous, random); then the output is built and layers \
+             (layer name -> shown) and view (\"3d\" or a page's name) are checked against it; then fit, \
+             then camera (it wins over the fit), then check. The camera orbits its target: the eye is \
+             target + distance * (sin yaw * cos pitch, sin pitch, cos yaw * cos pitch), so yaw 0 looks \
+             from +z, a positive yaw moves the eye towards +x and a positive pitch looks down from \
+             above; to stand inside a room give a target in the room and a small distance (0.5). \
+             check: {count, from, stop} starts (or stops) a check of count seeds from from (default: \
+             the seed shown), run a slice per frame even while another workspace is shown; it never \
+             waits: read it with later calls (check.running, failed, codes, tags, numbers). texts: \
+             true adds the output's texts. show overrides whether the workspace is switched (default: \
+             only for requests that name viewer or change what is shown; a request that only reads or \
+             only concerns check does not). The answer: viewer, viewers, seed (text), properties, view, \
+             pages, layers, camera, bounds, stats, problems (level, code, text, page and at, point), \
+             build_ms, triangles, model_ms (null until the editor has made the model, which happens \
+             in the next frame while the workspace is shown), message, note, check. Take pictures with \
+             viewport_screenshot (source viewport) after the answer: they show the whole view panel \
+             with its header, tabs and hint line. The scene camera is never touched.",
+            json!({
+                "viewer": {"type": "string"},
+                "set": {"type": "object"},
+                "seed": {"type": ["string", "integer"]},
+                "step": {"type": "string", "enum": ["next", "previous", "random"]},
+                "layers": {"type": "object"},
+                "view": {"type": "string"},
+                "fit": {"type": "boolean"},
+                "camera": {
+                    "type": "object",
+                    "properties": {
+                        "yaw_deg": {"type": "number"},
+                        "pitch_deg": {"type": "number"},
+                        "distance": {"type": "number"},
+                        "target": vec3(),
+                    },
+                    "additionalProperties": false,
+                },
+                "check": {
+                    "type": "object",
+                    "properties": {
+                        "count": {"type": "integer", "minimum": 0, "maximum": 100000},
+                        "from": {"type": ["string", "integer"]},
+                        "stop": {"type": "boolean"},
+                    },
+                    "additionalProperties": false,
+                },
+                "texts": {"type": "boolean"},
+                "show": {"type": "boolean"},
+            }),
+            &[],
+        ),
+        tool(
             "editor_set_debug_views",
             "Switch VSync and the renderer's debug views, as the editor's Performance panel does; \
              what is left out stays. freeze_culling keeps culling the camera's view as it is \

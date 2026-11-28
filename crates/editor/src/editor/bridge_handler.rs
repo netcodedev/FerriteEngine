@@ -255,6 +255,7 @@ fn respond(request: BridgeRequest, cx: Context) -> BridgeResponse {
             Ok(json!({ "mode": "edit" }))
         }
         BridgeRequest::SaveScene => save(state),
+        BridgeRequest::Viewer(request) => viewer(state, request),
         BridgeRequest::Screenshot { .. } => unreachable!("answered after the frame"),
     };
     match result {
@@ -271,6 +272,22 @@ fn edit_mode_only(state: &EditorState, what: &str) -> Result<(), String> {
         Mode::Edit => Ok(()),
         Mode::Play => Err(format!("stop play mode first (editor_stop) to {what}")),
     }
+}
+
+/// `editor_viewer`: the viewer's own work, then the workspace switch the
+/// reply asks for (refused in play mode, which the answer says).
+fn viewer(state: &mut EditorState, request: ferrite::core::mcp_bridge::protocol::ViewerRequest) -> Answer {
+    let reply = super::viewer::bridge::request(&mut state.viewer, request)?;
+    let mut answer = reply.answer;
+    if reply.show {
+        match state.mode {
+            Mode::Edit => state.push(Command::SetWorkspace(crate::editor::Workspace::Viewer)),
+            Mode::Play => {
+                answer["note"] = json!("play mode: the viewer workspace is not shown; stop play mode to see it");
+            }
+        }
+    }
+    Ok(answer)
 }
 
 /// Changes made in play mode live only until play mode stops.

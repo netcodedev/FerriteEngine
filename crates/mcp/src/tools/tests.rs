@@ -348,6 +348,25 @@ fn editor_set_property_wraps_the_value_in_a_property_wire() {
     handle.join().unwrap();
 }
 
+#[test]
+fn editor_viewer_is_in_the_catalog_and_forwards_as_op_viewer() {
+    assert!(catalog().iter().any(|t| t.name == "editor_viewer"));
+    let (state, dir) = tmp_project("viewer");
+    let editor = fake_editor(&dir, 1, |request| json!({"result": "ok", "data": request}));
+    let v = dispatch(
+        &state,
+        "editor_viewer",
+        json!({"viewer": "Houses", "seed": "0x11", "camera": {"distance": 0.5}, "layers": {"Roof": false}}),
+    )
+    .unwrap();
+    assert_eq!(v["op"], "viewer");
+    assert_eq!(v["viewer"], "Houses");
+    assert_eq!(v["seed"], "0x11");
+    assert_eq!(v["camera"]["distance"], 0.5);
+    assert_eq!(v["layers"]["Roof"], false);
+    editor.join().unwrap();
+}
+
 /// A fake editor answering `count` requests with `answer(request)`.
 fn fake_editor(
     dir: &Path,

@@ -43,6 +43,7 @@ pub mod stats;
 pub mod titlebar;
 pub mod toolbar;
 pub mod toggle_window;
+pub mod viewer;
 pub mod viewport;
 pub mod world_map;
 
@@ -62,6 +63,8 @@ pub enum Workspace {
     ScatterGraph,
     /// A material or material graph (see `material`).
     Material,
+    /// What a script's viewer shows (see `viewer`).
+    Viewer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,6 +274,10 @@ pub enum Command {
         node: ferrite::terrain::scatter::graph::NodeId,
         asset: AssetRef,
     },
+    /// Show the script viewer of this name in the viewer workspace.
+    OpenViewer(String),
+    /// Leave the viewer workspace.
+    CloseViewer,
 }
 
 /// What the MCP bridge asks the asset browser to show.
@@ -308,6 +315,7 @@ pub struct EditorState {
     pub asset_panels: DataSource<bool>,
     pub scatter_panels: DataSource<bool>,
     pub material_panels: DataSource<bool>,
+    pub viewer_panels: DataSource<bool>,
     /// The asset browser is part of the scene and the asset workspace.
     pub browser_panel: DataSource<bool>,
     /// The asset open in the asset workspace.
@@ -317,6 +325,8 @@ pub struct EditorState {
     pub scatter: Option<scatter::ScatterEdit>,
     /// The material or material graph open in the material workspace.
     pub material: Option<material::MaterialEdit>,
+    /// What the viewer workspace shows.
+    pub viewer: viewer::ViewerState,
     /// Asks the material graph canvas to open its add menu, or to fit.
     pub material_open_menu: bool,
     pub material_fit: bool,
@@ -403,11 +413,13 @@ impl EditorState {
             asset_panels: DataSource::new(false),
             scatter_panels: DataSource::new(false),
             material_panels: DataSource::new(false),
+            viewer_panels: DataSource::new(false),
             browser_panel: DataSource::new(true),
             asset_edit: None,
             anim: anim::AnimEditor::new(),
             scatter: None,
             material: None,
+            viewer: viewer::ViewerState::new(viewer::Source::scripts()),
             material_open_menu: false,
             material_fit: false,
             scatter_open_menu: false,

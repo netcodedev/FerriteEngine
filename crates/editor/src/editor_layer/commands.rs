@@ -498,6 +498,10 @@ impl EditorLayer {
                         .set_status(tr!("commands.stop_play_before_anim"));
                     return;
                 }
+                if mode == Mode::Play && workspace == Workspace::Viewer {
+                    self.state.borrow_mut().set_status(tr!("commands.stop_play_first"));
+                    return;
+                }
                 let mut state = self.state.borrow_mut();
                 state.workspace = workspace;
                 state.scene_panels.write(workspace == Workspace::Scene);
@@ -505,8 +509,18 @@ impl EditorLayer {
                 state.asset_panels.write(workspace == Workspace::Asset);
                 state.scatter_panels.write(workspace == Workspace::ScatterGraph);
                 state.material_panels.write(workspace == Workspace::Material);
-                state.browser_panel.write(workspace != Workspace::Animation);
+                state.viewer_panels.write(workspace == Workspace::Viewer);
+                state.browser_panel.write(!matches!(workspace, Workspace::Animation | Workspace::Viewer));
             }
+            Command::OpenViewer(name) => {
+                if mode == Mode::Play {
+                    self.state.borrow_mut().set_status(tr!("commands.stop_play_first"));
+                    return;
+                }
+                self.state.borrow_mut().viewer.open(&name);
+                self.run(Command::SetWorkspace(Workspace::Viewer));
+            }
+            Command::CloseViewer => self.run(Command::SetWorkspace(Workspace::Scene)),
             Command::CloseScatterEditor => {
                 // The world plants the saved graph again (unsaved edits stay
                 // in the editor's copy).
@@ -984,6 +998,9 @@ impl EditorLayer {
                 None => false,
             };
         }
+        if workspace == Workspace::Viewer {
+            return self.viewer_shortcut(key, ctrl, shift);
+        }
         if workspace == Workspace::Animation {
             let command = match (key, ctrl) {
                 (Key::S, true) => Some(Command::SaveGraph),
@@ -1046,5 +1063,35 @@ impl EditorLayer {
             }
             None => false,
         }
+    }
+
+    /// The viewer workspace's keys. Placed before the scene's, so Delete,
+    /// W, E and R never reach the hidden scene.
+    fn viewer_shortcut(&mut self, key: Key, ctrl: bool, shift: bool) -> bool {
+        use crate::editor::viewer::SeedStep;
+        let mut state = self.state.borrow_mut();
+        let viewer = &mut state.viewer;
+        match (key, ctrl) {
+            (Key::R, true) => state.push(Command::ReloadScripts),
+            (Key::Escape, false) => state.push(Command::CloseViewer),
+            (Key::Left, false) => viewer.step_seed(if shift { SeedStep::By(-10) } else { SeedStep::Previous }),
+            (Key::Right, false) => viewer.step_seed(if shift { SeedStep::By(10) } else { SeedStep::Next }),
+            (Key::R, false) => viewer.step_seed(SeedStep::Random),
+            (Key::Tab, false) => viewer.cycle_tab(!shift),
+            (Key::PageDown, false) => viewer.layer_down(),
+            (Key::PageUp, false) => viewer.layer_up(),
+            (Key::F | Key::Home, false) => viewer.fit(),
+            (Key::Num1, false) => viewer.toggle_layer(0),
+            (Key::Num2, false) => viewer.toggle_layer(1),
+            (Key::Num3, false) => viewer.toggle_layer(2),
+            (Key::Num4, false) => viewer.toggle_layer(3),
+            (Key::Num5, false) => viewer.toggle_layer(4),
+            (Key::Num6, false) => viewer.toggle_layer(5),
+            (Key::Num7, false) => viewer.toggle_layer(6),
+            (Key::Num8, false) => viewer.toggle_layer(7),
+            (Key::Num9, false) => viewer.toggle_layer(8),
+            _ => return false,
+        }
+        true
     }
 }

@@ -1,4 +1,4 @@
-use std::{f32::consts::TAU, time::Instant};
+use std::{cell::RefCell, f32::consts::TAU, rc::Rc, time::Instant};
 
 use ferrite::{
     core::{
@@ -31,8 +31,8 @@ const SPINNER_DOTS: usize = 8;
 const SPINNER_DOT: f32 = 3.5;
 const SPINNER_RADIUS: f32 = 6.5;
 
-/// Top bar: File and Window menus, gizmo tools, play/stop and the latest
-/// status message.
+/// Top bar: File, Window and (while scripts offer any) Viewers menus,
+/// gizmo tools, play/stop and the latest status message.
 pub struct Toolbar {
     handle: UIElementHandle,
     state: Shared,
@@ -42,6 +42,11 @@ pub struct Toolbar {
     separator: Plane,
     file_menu: MenuButton,
     window_menu: MenuButton,
+    /// The script viewers; shown only while there are any.
+    viewers_menu: MenuButton,
+    /// The names the Viewers menu lists, shared with its callback (menus
+    /// dispatch by index).
+    viewer_names: Rc<RefCell<Vec<String>>>,
     move_button: Button,
     rotate_button: Button,
     scale_button: Button,
@@ -133,6 +138,20 @@ impl Toolbar {
             }),
         );
 
+        let viewer_names: Rc<RefCell<Vec<String>>> = Rc::default();
+        let viewers_state = state.clone();
+        let names = viewer_names.clone();
+        let viewers_menu = MenuButton::new(
+            tr!("toolbar.viewers"),
+            Vec::new(),
+            Box::new(move |index, _scene| {
+                let name = names.borrow().get(index).cloned();
+                if let Some(name) = name {
+                    send(&viewers_state, Command::OpenViewer(name));
+                }
+            }),
+        );
+
         let move_state = state.clone();
         let move_button = tool_button(
             tr!("toolbar.move"),
@@ -184,6 +203,8 @@ impl Toolbar {
             separator: PlaneBuilder::new().color(theme::BORDER).build(),
             file_menu,
             window_menu,
+            viewers_menu,
+            viewer_names,
             move_button,
             rotate_button,
             scale_button,
@@ -215,11 +236,15 @@ impl Toolbar {
 
     fn widgets_mut(&mut self) -> Vec<&mut dyn UIElement> {
         let scene = self.state.borrow().workspace == Workspace::Scene;
+        let viewers = !self.viewer_names.borrow().is_empty();
         let mut widgets: Vec<&mut dyn UIElement> = vec![
             &mut self.file_menu,
             &mut self.window_menu,
             &mut self.play_button,
         ];
+        if viewers {
+            widgets.push(&mut self.viewers_menu);
+        }
         if scene {
             widgets.push(&mut self.move_button);
             widgets.push(&mut self.rotate_button);
@@ -235,6 +260,9 @@ impl Toolbar {
             &self.window_menu,
             &self.play_button,
         ];
+        if !self.viewer_names.borrow().is_empty() {
+            widgets.push(&self.viewers_menu);
+        }
         if scene {
             widgets.push(&self.move_button);
             widgets.push(&self.rotate_button);
@@ -258,6 +286,13 @@ impl UIElement for Toolbar {
         // Rebuilds its entries only when a check mark actually changes.
         self.window_menu
             .set_menu_items(window_items(stats_on, widgets_on, assets_on, console_on));
+        // The viewers of the scripts loaded now (they change on a reload).
+        let names = ferrite::core::script::viewer_names();
+        if *self.viewer_names.borrow() != names {
+            self.viewers_menu.set_items(names.clone());
+            *self.viewer_names.borrow_mut() = names;
+        }
+        let viewers = !self.viewer_names.borrow().is_empty();
         let (rect, viewport, mode, gizmo, status, workspace) = {
             let state = self.state.borrow();
             (
@@ -277,10 +312,11 @@ impl UIElement for Toolbar {
 
         let y = rect.y + ((rect.h - BUTTON_HEIGHT) * 0.5).round();
         let mut x = rect.x + 8.0;
-        for widget in [
-            &mut self.file_menu as &mut dyn UIElement,
-            &mut self.window_menu,
-        ] {
+        let mut menus: Vec<&mut dyn UIElement> = vec![&mut self.file_menu, &mut self.window_menu];
+        if viewers {
+            menus.push(&mut self.viewers_menu);
+        }
+        for widget in menus {
             widget.set_offset(Offset { x, y });
             x += widget.get_size().width + 2.0;
         }
@@ -499,5 +535,7 @@ impl UIElement for Toolbar {
         for widget in self.widgets_mut() {
             widget.set_z_index(z_index + 1.0);
         }
+        // Also while hidden: it may appear after a script reload.
+        self.viewers_menu.set_z_index(z_index + 1.0);
     }
 }

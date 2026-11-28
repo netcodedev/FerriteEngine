@@ -189,7 +189,7 @@ impl Splitter {
                 let max = (layout.window_w - layout.hierarchy.w - MIN_VIEWPORT).max(MIN_COLUMN);
                 let width = (layout.window_w - x).clamp(MIN_COLUMN, max).round();
                 match workspace {
-                    Workspace::Scene | Workspace::Asset => sizes.stats = width,
+                    Workspace::Scene | Workspace::Asset | Workspace::Viewer => sizes.stats = width,
                     Workspace::Animation | Workspace::ScatterGraph | Workspace::Material => sizes.preview = width,
                 }
             }
@@ -236,9 +236,11 @@ impl UIElement for Splitter {
                     let state = self.state.borrow();
                     (state.layout, state.workspace)
                 };
-                // The asset workspace uses the left column as one panel.
-                let edge = Self::edge_at(&layout, x, y)
-                    .filter(|edge| !(workspace == Workspace::Asset && *edge == Edge::SideSplit));
+                // The asset and viewer workspaces use the left column as
+                // one panel.
+                let edge = Self::edge_at(&layout, x, y).filter(|edge| {
+                    !(matches!(workspace, Workspace::Asset | Workspace::Viewer) && *edge == Edge::SideSplit)
+                });
                 if edge != self.hover {
                     window.set_cursor(edge.map(|e| Cursor::standard(e.cursor())));
                     self.hover = edge;

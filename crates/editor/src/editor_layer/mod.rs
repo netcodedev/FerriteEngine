@@ -55,6 +55,7 @@ use crate::editor::{
     titlebar::TitleBar,
     toggle_window::ToggleWindow,
     toolbar::Toolbar,
+    viewer::{params::ViewerParams, view::ViewerView},
     viewport::{Viewport, ViewportAction},
     Command, EditorState, EntityTemplate, Mode, Shared, Workspace,
 };
@@ -65,6 +66,8 @@ mod commands;
 
 /// How often the editor's arrangement is checked and saved to the project.
 const SETTINGS_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long the viewer's check of many seeds may run per frame.
+const VIEWER_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 /// Terrain collider triangles are drawn only this close to the camera.
 const COLLIDER_MESH_DISTANCE: f32 = 96.0;
 
@@ -196,7 +199,7 @@ impl EditorLayer {
         // Also ahead of the panels: it has to see the release that ends a
         // drag before the panel under the cursor does.
         add(&mut ui, Box::new(DragLayer::new(state.clone())));
-        let (scene_panels, anim_panels, asset_panels, scatter_panels, material_panels, browser_panel) = {
+        let (scene_panels, anim_panels, asset_panels, scatter_panels, material_panels, viewer_panels, browser_panel) = {
             let s = state.borrow();
             (
                 s.scene_panels.clone(),
@@ -204,6 +207,7 @@ impl EditorLayer {
                 s.asset_panels.clone(),
                 s.scatter_panels.clone(),
                 s.material_panels.clone(),
+                s.viewer_panels.clone(),
                 s.browser_panel.clone(),
             )
         };
@@ -237,6 +241,13 @@ impl EditorLayer {
             Box::new(MaterialPreview::new(state.clone())),
         ] {
             add(&mut ui, Box::new(ToggleWindow::new(material_panels.clone(), panel)));
+        }
+        // Viewer workspace.
+        for panel in [
+            Box::new(ViewerParams::new(state.clone())) as Box<dyn UIElement>,
+            Box::new(ViewerView::new(state.clone())),
+        ] {
+            add(&mut ui, Box::new(ToggleWindow::new(viewer_panels.clone(), panel)));
         }
         // Shared by the scene, asset, scatter graph and material workspaces.
         add(
@@ -667,6 +678,15 @@ impl Layer for EditorLayer {
             self.on_script_event(event);
         }
         self.process_bridge_requests();
+        {
+            // The viewer builds only while it is shown; its check of many
+            // seeds runs whatever is shown.
+            let mut state = self.state.borrow_mut();
+            let shown = state.workspace == Workspace::Viewer;
+            if state.viewer.tick(shown, VIEWER_BUDGET) {
+                state.set_status(tr!("viewer.rebuilt"));
+            }
+        }
         if let Some(status) = self.exporter.poll() {
             self.state.borrow_mut().set_status(status);
         }
@@ -697,7 +717,7 @@ impl Layer for EditorLayer {
                 widgets: show_widgets,
             },
             // Settings on the left, the preview takes the rest.
-            Workspace::Asset => RightColumn::Panels {
+            Workspace::Asset | Workspace::Viewer => RightColumn::Panels {
                 stats: false,
                 widgets: false,
             },
@@ -707,8 +727,9 @@ impl Layer for EditorLayer {
             window.width as f32,
             window.height as f32,
             right,
-            show_assets && workspace != Workspace::Animation,
-            show_console && workspace != Workspace::Animation,
+            // The viewer's view takes the full height.
+            show_assets && !matches!(workspace, Workspace::Animation | Workspace::Viewer),
+            show_console && !matches!(workspace, Workspace::Animation | Workspace::Viewer),
             &sizes,
         );
         self.state.borrow_mut().layout = layout;
@@ -879,8 +900,14 @@ impl Layer for EditorLayer {
             return;
         }
 
-        if let WindowEvent::Key(key, _, Action::Press, modifiers) = event {
-            if !self.viewport.is_flying() && self.shortcut(*key, *modifiers) {
+        // Held keys step seeds and storeys in the viewer.
+        let in_viewer = self.state.borrow().workspace == Workspace::Viewer;
+        let repeat = |key: &glfw::Key| {
+            in_viewer && matches!(key, glfw::Key::Left | glfw::Key::Right | glfw::Key::PageUp | glfw::Key::PageDown)
+        };
+        if let WindowEvent::Key(key, _, Action::Press, modifiers) | WindowEvent::Key(key, _, Action::Repeat, modifiers) = event {
+            let press = matches!(event, WindowEvent::Key(_, _, Action::Press, _));
+            if (press || repeat(key)) && !self.viewport.is_flying() && self.shortcut(*key, *modifiers) {
                 self.run_commands();
                 self.apply_pending_cursor(window);
                 return;

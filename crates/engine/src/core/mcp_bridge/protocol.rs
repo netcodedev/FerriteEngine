@@ -345,6 +345,77 @@ pub enum BridgeRequest {
         #[serde(default)]
         format: Option<String>,
     },
+    /// Drive the viewer workspace and read what it shows.
+    Viewer(ViewerRequest),
+}
+
+/// What `BridgeRequest::Viewer` asks of the viewer workspace. Every field
+/// is optional; with none the request only reads.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ViewerRequest {
+    /// The viewer to open. Without it: the one open; if none is open, the
+    /// only one registered.
+    #[serde(default)]
+    pub viewer: Option<String>,
+    /// Property name -> value (bool, number or text).
+    #[serde(default)]
+    pub set: Option<serde_json::Map<String, serde_json::Value>>,
+    /// A decimal or 0x text, or a whole number up to 2^53.
+    #[serde(default)]
+    pub seed: Option<serde_json::Value>,
+    /// "next", "previous" or "random".
+    #[serde(default)]
+    pub step: Option<String>,
+    /// Layer name -> shown.
+    #[serde(default)]
+    pub layers: Option<serde_json::Map<String, serde_json::Value>>,
+    /// "3d" or a page's name.
+    #[serde(default)]
+    pub view: Option<String>,
+    #[serde(default)]
+    pub fit: Option<bool>,
+    #[serde(default)]
+    pub camera: Option<ViewerCamera>,
+    #[serde(default)]
+    pub check: Option<ViewerCheckRequest>,
+    /// Include the output's texts in the answer.
+    #[serde(default)]
+    pub texts: Option<bool>,
+    /// Switch to the viewer workspace. Default: true when the request names
+    /// `viewer` or changes what is shown (`set`, `seed`, `step`, `layers`,
+    /// `view`, `fit`, `camera`); false for a request that only reads or
+    /// only concerns `check`.
+    #[serde(default)]
+    pub show: Option<bool>,
+}
+
+/// The orbit camera of the viewer's 3D tab; fields left out keep their
+/// value. The eye is `target + distance * (sin yaw * cos pitch, sin pitch,
+/// cos yaw * cos pitch)`: yaw 0 looks from +z, a positive yaw moves the eye
+/// towards +x, a positive pitch looks down from above.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ViewerCamera {
+    #[serde(default)]
+    pub yaw_deg: Option<f32>,
+    #[serde(default)]
+    pub pitch_deg: Option<f32>,
+    #[serde(default)]
+    pub distance: Option<f32>,
+    #[serde(default)]
+    pub target: Option<[f32; 3]>,
+}
+
+/// Start or stop the viewer's check over many seeds.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ViewerCheckRequest {
+    /// How many seeds, at most 100000. 0 with `stop` only stops.
+    #[serde(default)]
+    pub count: u32,
+    /// First seed (as `ViewerRequest::seed`); default: the seed shown.
+    #[serde(default)]
+    pub from: Option<serde_json::Value>,
+    #[serde(default)]
+    pub stop: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -472,6 +543,22 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_viewer_request_parses_with_its_fields_beside_the_op() {
+        let req: BridgeRequest = serde_json::from_str(
+            r#"{"op":"viewer","viewer":"Houses","seed":"0x11","camera":{"distance":0.5},"layers":{"Roof":false}}"#,
+        )
+        .unwrap();
+        let BridgeRequest::Viewer(request) = req else { panic!("wrong variant") };
+        assert_eq!(request.viewer.as_deref(), Some("Houses"));
+        assert_eq!(request.seed, Some(serde_json::json!("0x11")));
+        assert_eq!(request.camera.unwrap().distance, Some(0.5));
+        assert_eq!(request.layers.unwrap()["Roof"], serde_json::json!(false));
+        assert!(request.set.is_none() && request.show.is_none());
+        let req: BridgeRequest = serde_json::from_str(r#"{"op":"viewer"}"#).unwrap();
+        assert!(matches!(req, BridgeRequest::Viewer(ViewerRequest { viewer: None, .. })));
     }
 
     #[test]

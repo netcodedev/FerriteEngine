@@ -1,0 +1,481 @@
+//! The viewer workspace's main area: a header with the title, one button
+//! per tab and Fit; below it the 3D view of the output's parts (opaque
+//! ones first, then the see-through ones over them) with its orbit camera;
+//! below that a line of hints.
+//!
+//! The model of the parts is made in `update` when the output's revision
+//! moved, never while drawing. It lives in a thread-local and is freed in
+//! `release` (registered with `material::on_release`) while the GL context
+//! is alive.
+
+use std::cell::RefCell;
+
+use cgmath::{InnerSpace, Matrix4, Point3, SquareMatrix, Vector3};
+use ferrite::core::{
+    model::{generated, Model},
+    primitives::{Offset, Position, Size},
+    renderer::{
+        line::{Line, LineRenderer},
+        pbr::Lighting,
+        plane::{Plane, PlaneBuilder},
+        text::{icons, Text},
+    },
+    scene::Scene,
+    viewer::ViewerOutput,
+};
+use ferrite_ui::ui::{
+    element_handle::UIElementHandle,
+    elements::button::{Button, ButtonStyle},
+    theme, UIElement,
+};
+use glfw::{Action, Glfw, Modifiers, MouseButton, WindowEvent};
+
+use super::{super::layout::Rect, Tab};
+use crate::editor::Shared;
+
+const HEADER_HEIGHT: f32 = 36.0;
+const HINT_HEIGHT: f32 = 22.0;
+const Z: f32 = 2.0;
+/// The camera's field of view, top to bottom.
+const FOV_DEG: f32 = 45.0;
+/// Fixed, so the camera can stand inside a 1.4 m hall.
+const NEAR: f32 = 0.05;
+/// Turning by dragging, degrees per pixel.
+const YAW_PER_PX: f32 = 0.4;
+const PITCH_PER_PX: f32 = 0.3;
+/// One wheel notch changes the distance by this factor.
+const ZOOM_STEP: f32 = 0.9;
+
+thread_local! {
+    /// The model of the output's parts and the revision it was made for.
+    static MODEL: RefCell<Option<(u64, Model)>> = const { RefCell::new(None) };
+}
+
+/// What a drag does.
+#[derive(Clone, Copy, PartialEq)]
+enum Drag {
+    Turn,
+    Move,
+}
+
+pub struct ViewerView {
+    handle: UIElementHandle,
+    state: Shared,
+    offset: Offset,
+    size: Size,
+    header: Plane,
+    title: Text,
+    hint: Text,
+    /// "3D", then a button per page.
+    tabs: Vec<Button>,
+    /// The tab names the buttons were made for, and the one marked shown.
+    tabs_for: (Vec<String>, Option<Tab>),
+    fit: Button,
+    /// The revision the model was made for.
+    model_revision: Option<u64>,
+    drag: Option<(Drag, f32, f32)>,
+}
+
+/// A part's colour as `Model::set_material_color` takes it: sRGB, each
+/// channel 0 to 1.
+pub fn material_colour([r, g, b]: [u8; 3]) -> [f32; 3] {
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
+}
+
+fn header_button(label: &str, on_click: Box<dyn Fn(&mut Scene)>) -> Button {
+    let mut button = Button::new(Position::default(), Size::new(10.0, 24.0), on_click);
+    button.set_label(label);
+    button.set_style(ButtonStyle::Ghost);
+    button.fit(24.0);
+    button
+}
+
+impl ViewerView {
+    pub fn new(state: Shared) -> Self {
+        let fit_state = state.clone();
+        let mut fit = header_button(tr!("viewer.fit"), Box::new(move |_| fit_state.borrow_mut().viewer.fit()));
+        fit.set_icon(icons::MAXIMIZE);
+        fit.set_tooltip(tr!("viewer.fit_tip"));
+        fit.fit(24.0);
+        Self {
+            handle: UIElementHandle::new(),
+            state,
+            offset: Offset::default(),
+            size: Size::default(),
+            header: PlaneBuilder::new().color(theme::BG_PANEL).border_color(theme::BORDER).border_thickness(1.0).build(),
+            title: theme::heading("", theme::FONT_SIZE, theme::TEXT),
+            hint: theme::text("", theme::FONT_SIZE_SMALL, theme::TEXT_DIM),
+            tabs: Vec::new(),
+            tabs_for: (Vec::new(), None),
+            fit,
+            model_revision: None,
+            drag: None,
+        }
+    }
+
+    fn rect(&self) -> Rect {
+        self.state.borrow().layout.viewport
+    }
+
+    fn view_rect(&self) -> Rect {
+        let r = self.rect();
+        Rect { x: r.x, y: r.y + HEADER_HEIGHT, w: r.w, h: (r.h - HEADER_HEIGHT - HINT_HEIGHT).max(1.0) }
+    }
+
+    /// Make the tab buttons again when the pages or the shown tab changed.
+    fn update_tabs(&mut self) {
+        let (pages, shown) = {
+            let s = self.state.borrow();
+            (s.viewer.page_names(), s.viewer.shown_tab())
+        };
+        if self.tabs_for.0 == pages && self.tabs_for.1.as_ref() == Some(&shown) {
+            return;
+        }
+        let mut tabs = vec![Tab::View3d];
+        tabs.extend(pages.iter().cloned().map(Tab::Page));
+        self.tabs = tabs
+            .into_iter()
+            .map(|tab| {
+                let label = match &tab {
+                    Tab::View3d => tr!("viewer.tab.3d").to_string(),
+                    Tab::Page(name) => name.clone(),
+                };
+                let style = if tab == shown { ButtonStyle::Primary } else { ButtonStyle::Ghost };
+                let state = self.state.clone();
+                let mut button = header_button(&label, Box::new(move |_| state.borrow_mut().viewer.tab = tab.clone()));
+                button.set_style(style);
+                button
+            })
+            .collect();
+        self.tabs_for = (pages, Some(shown));
+    }
+
+    /// Make the model of the output's parts when the output changed.
+    fn update_model(&mut self) {
+        let (revision, output) = {
+            let s = self.state.borrow();
+            (s.viewer.revision, s.viewer.output.clone())
+        };
+        if self.model_revision == Some(revision) {
+            return;
+        }
+        self.model_revision = Some(revision);
+        let start = std::time::Instant::now();
+        let model = output.as_deref().and_then(make_model);
+        let ms = start.elapsed().as_secs_f32() * 1000.0;
+        MODEL.with(|m| *m.borrow_mut() = model.map(|model| (revision, model)));
+        self.state.borrow_mut().viewer.model_ms = Some(ms);
+    }
+
+    fn widgets_mut(&mut self) -> impl Iterator<Item = &mut Button> {
+        self.tabs.iter_mut().chain(std::iter::once(&mut self.fit))
+    }
+
+    fn widgets(&self) -> impl Iterator<Item = &Button> {
+        self.tabs.iter().chain(std::iter::once(&self.fit))
+    }
+
+    fn render_3d(&self, view: Rect) {
+        let (orbit, bounds, (opaque, faded), lines, crosses) = {
+            let s = self.state.borrow();
+            let v = &s.viewer;
+            let lines: Vec<(Vec<Line>, Vector3<f32>, bool)> = v
+                .output
+                .as_ref()
+                .map(|o| {
+                    o.lines
+                        .iter()
+                        .filter(|l| v.layer_shown(&l.layer))
+                        .map(|l| (l.segments.iter().filter_map(|s| segment(s[0], s[1])).collect(), colour3(l.colour), l.on_top))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let crosses: Vec<Line> = v
+                .output
+                .as_ref()
+                .map(|o| o.problems.iter().filter_map(|p| p.point).flat_map(cross).collect())
+                .unwrap_or_default();
+            (v.orbit, v.bounds(), v.visible_parts(), lines, crosses)
+        };
+        let [ex, ey, ez] = orbit.eye();
+        let eye = Point3::new(ex, ey, ez);
+        let target = Point3::new(orbit.target[0], orbit.target[1], orbit.target[2]);
+        let radius = bounds.map_or(1.0, super::radius);
+        let far = (20.0 * radius).max(200.0);
+        let projection = cgmath::perspective(cgmath::Deg(FOV_DEG), view.w / view.h.max(1.0), NEAR, far);
+        let vp = projection * Matrix4::look_at_rh(eye, target, Vector3::unit_y());
+
+        // A 1 m floor grid at y = 0, as large as what is shown.
+        let extent = (radius * 1.5).clamp(10.0, 100.0).ceil();
+        let mut grid = Vec::new();
+        let n = (extent * 2.0) as i32;
+        for i in 0..=n {
+            let t = -extent + i as f32;
+            grid.push(Line::new(Point3::new(t, 0.0, -extent), Vector3::unit_z(), extent * 2.0));
+            grid.push(Line::new(Point3::new(-extent, 0.0, t), Vector3::unit_x(), extent * 2.0));
+        }
+        LineRenderer::render_lines(&vp, &grid, Vector3::new(0.16, 0.17, 0.2), false);
+
+        let lighting = Lighting::preview(Vector3::new(3.0, 5.0, 4.0), eye);
+        MODEL.with(|m| {
+            if let Some((_, model)) = m.borrow().as_ref() {
+                if !opaque.is_empty() {
+                    model.render_meshes(&opaque, None, &lighting, &Matrix4::identity(), &vp);
+                }
+                for (opacity, names) in &faded {
+                    model.render_faded_meshes(Some(names), *opacity as f32 / 255.0, true, &lighting, &Matrix4::identity(), &vp);
+                }
+            }
+        });
+        for (segments, colour, on_top) in &lines {
+            LineRenderer::render_lines(&vp, segments, *colour, *on_top);
+        }
+        if !crosses.is_empty() {
+            LineRenderer::render_lines(&vp, &crosses, Vector3::new(0.95, 0.3, 0.3), true);
+        }
+    }
+}
+
+/// The model of `output`'s parts, each material coloured as its part.
+fn make_model(output: &ViewerOutput) -> Option<Model> {
+    let parts: Vec<(&str, &generated::MeshPart)> = output.parts.iter().map(|p| (p.name.as_str(), &p.mesh)).collect();
+    if parts.iter().all(|(_, mesh)| mesh.is_empty()) {
+        return None;
+    }
+    let mut model = match generated::build_model(&parts) {
+        Ok(model) => model,
+        Err(e) => {
+            log::warn!("viewer: {e}");
+            return None;
+        }
+    };
+    // Material 0 is the loader's default material; the parts' follow.
+    for i in 1..model.materials().len() {
+        let Some(name) = model.material_name_at(i) else { continue };
+        if let Some(part) = output.parts.iter().find(|p| p.name == name) {
+            model.set_material_color(i, material_colour(part.colour));
+        }
+    }
+    Some(model)
+}
+
+fn colour3(c: [u8; 3]) -> Vector3<f32> {
+    let [r, g, b] = material_colour(c);
+    Vector3::new(r, g, b)
+}
+
+/// A line from `a` to `b`; `None` for one of no length.
+fn segment(a: [f32; 3], b: [f32; 3]) -> Option<Line> {
+    let d = Vector3::new(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+    let length = d.magnitude();
+    (length > 1e-6 && length.is_finite()).then(|| Line::new(Point3::new(a[0], a[1], a[2]), d / length, length))
+}
+
+/// A small cross of three lines at `p`.
+fn cross(p: [f32; 3]) -> Vec<Line> {
+    let h = 0.25;
+    [[h, 0.0, 0.0], [0.0, h, 0.0], [0.0, 0.0, h]]
+        .into_iter()
+        .filter_map(|[x, y, z]| segment([p[0] - x, p[1] - y, p[2] - z], [p[0] + x, p[1] + y, p[2] + z]))
+        .collect()
+}
+
+impl UIElement for ViewerView {
+    fn update(&mut self, scene: &mut Scene) {
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        REGISTERED.call_once(|| ferrite::core::material::on_release(release));
+        let r = self.rect();
+        self.size = Size::new(r.w, r.h);
+        self.header.set_position(Position::new(r.x, r.y, Z));
+        self.header.set_size(Size::new(r.w, HEADER_HEIGHT));
+        self.update_tabs();
+        self.update_model();
+        let (title, tab) = {
+            let s = self.state.borrow();
+            let v = &s.viewer;
+            let title = match (&v.message, v.name.is_empty()) {
+                (Some(message), _) => message.clone(),
+                (None, true) => tr!("viewer.title").to_string(),
+                (None, false) => format!("{}   ·   {} {}", v.name, tr!("viewer.seed"), v.seed),
+            };
+            (title, v.shown_tab())
+        };
+        self.title.set_content(&title);
+        self.title.prepare_render_at(Position::new(r.x + 10.0, r.y + theme::center_y(&self.title, HEADER_HEIGHT), Z + 1.0));
+        // The tabs after the title, Fit at the right.
+        let by = r.y + (HEADER_HEIGHT - 24.0) * 0.5;
+        let mut bx = r.x + 10.0 + self.title.measure_width() + 16.0;
+        for button in &mut self.tabs {
+            button.set_offset(Offset { x: bx, y: by });
+            bx += button.get_size().width + 4.0;
+        }
+        let fit_w = self.fit.get_size().width;
+        self.fit.set_offset(Offset { x: r.x + r.w - 8.0 - fit_w, y: by });
+        self.hint.set_content(match tab {
+            Tab::View3d => tr!("viewer.hint.3d"),
+            Tab::Page(_) => tr!("viewer.hint.page"),
+        });
+        let v = self.view_rect();
+        self.hint.prepare_render_at(Position::new(v.x + 8.0, v.y + v.h + 3.0, Z + 1.0));
+        for button in self.widgets_mut() {
+            button.update(scene);
+        }
+    }
+
+    fn render(&self) {
+        let view = self.view_rect();
+        if view.w < 8.0 || view.h < 8.0 {
+            return;
+        }
+        let (window_w, window_h, tab) = {
+            let s = self.state.borrow();
+            (s.layout.window_w, s.layout.window_h, s.viewer.shown_tab())
+        };
+        let gl = [view.x as i32, (window_h - view.y - view.h) as i32, view.w as i32, view.h as i32];
+        let bg = theme::BG_FIELD;
+        ferrite::core::gfx::begin_region(
+            ferrite::core::gfx::Rect::new(gl[0], gl[1], gl[2].max(0) as u32, gl[3].max(0) as u32),
+            [bg.0, bg.1, bg.2, 1.0],
+        );
+        if tab == Tab::View3d {
+            self.render_3d(view);
+        }
+        ferrite::core::gfx::end_region(ferrite::core::gfx::Rect::sized(window_w as u32, window_h as u32));
+    }
+
+    fn render_overlay(&self) {
+        self.header.render();
+        self.title.render();
+        self.hint.render();
+        for button in self.widgets() {
+            button.render();
+        }
+    }
+
+    fn handle_events(&mut self, scene: &mut Scene, window: &mut glfw::Window, glfw: &mut Glfw, event: &WindowEvent) -> bool {
+        for button in self.widgets_mut() {
+            if button.handle_events(scene, window, glfw, event) && !matches!(event, WindowEvent::CursorPos(..)) {
+                return true;
+            }
+        }
+        let view = self.view_rect();
+        let page = self.state.borrow().viewer.shown_tab() != Tab::View3d;
+        match event {
+            WindowEvent::MouseButton(button, Action::Press, modifiers) => {
+                let (x, y) = window.get_cursor_pos();
+                if !view.contains(x as f32, y as f32) {
+                    return false;
+                }
+                let kind = match button {
+                    MouseButton::Button1 if !modifiers.contains(Modifiers::Shift) => Drag::Turn,
+                    MouseButton::Button1 | MouseButton::Button2 | MouseButton::Button3 => Drag::Move,
+                    _ => return true,
+                };
+                self.drag = Some((kind, x as f32, y as f32));
+                true
+            }
+            // The release that ends a drag begun here, wherever it is.
+            WindowEvent::MouseButton(_, Action::Release, _) => self.drag.take().is_some(),
+            WindowEvent::CursorPos(x, y) => {
+                let Some((kind, lx, ly)) = self.drag else {
+                    return false;
+                };
+                let (x, y) = (*x as f32, *y as f32);
+                let (dx, dy) = (x - lx, y - ly);
+                self.drag = Some((kind, x, y));
+                if page {
+                    // Taken, but a page is not moved by dragging yet:
+                    // drawing pages is stage E3 of the plan.
+                    return true;
+                }
+                let mut state = self.state.borrow_mut();
+                let orbit = &mut state.viewer.orbit;
+                match kind {
+                    Drag::Turn => {
+                        // The thing follows the mouse.
+                        orbit.yaw_deg -= dx * YAW_PER_PX;
+                        orbit.pitch_deg += dy * PITCH_PER_PX;
+                    }
+                    Drag::Move => {
+                        // The point under the cursor stays under it (at the
+                        // target's depth).
+                        let metres_per_px = 2.0 * orbit.distance * (FOV_DEG.to_radians() * 0.5).tan() / view.h.max(1.0);
+                        let [ex, ey, ez] = orbit.eye();
+                        let forward = (Vector3::from(orbit.target) - Vector3::new(ex, ey, ez)).normalize();
+                        let right = forward.cross(Vector3::unit_y()).normalize();
+                        let up = right.cross(forward);
+                        let shift = (-right * dx + up * dy) * metres_per_px;
+                        orbit.target = (Vector3::from(orbit.target) + shift).into();
+                    }
+                }
+                *orbit = orbit.sanitized();
+                true
+            }
+            WindowEvent::Scroll(_, dy) => {
+                let (x, y) = window.get_cursor_pos();
+                if !view.contains(x as f32, y as f32) {
+                    return false;
+                }
+                if !page {
+                    let mut state = self.state.borrow_mut();
+                    let orbit = &mut state.viewer.orbit;
+                    orbit.distance *= ZOOM_STEP.powf(*dy as f32);
+                    *orbit = orbit.sanitized();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn add_child(&mut self, _child: Box<dyn UIElement>) {}
+    fn add_child_to(&mut self, _p: UIElementHandle, _c: Box<dyn UIElement>) {}
+    fn contains_child(&self, _h: &UIElementHandle) -> bool {
+        false
+    }
+    fn get_child(&self, _h: &UIElementHandle) -> Option<&Box<dyn UIElement>> {
+        None
+    }
+    fn get_child_mut(&mut self, _h: &UIElementHandle) -> Option<&mut Box<dyn UIElement>> {
+        None
+    }
+    fn get_handle(&self) -> &UIElementHandle {
+        &self.handle
+    }
+    fn get_offset(&self) -> &Offset {
+        &self.offset
+    }
+    fn set_offset(&mut self, offset: Offset) {
+        self.offset = offset;
+    }
+    fn get_size(&self) -> &Size {
+        &self.size
+    }
+    fn set_z_index(&mut self, z: f32) {
+        self.header.set_z_index(z);
+    }
+}
+
+/// Free the model while the context is alive.
+pub fn release() {
+    let _ = MODEL.try_with(|m| m.borrow_mut().take());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colours_go_to_the_model_as_zero_to_one() {
+        assert_eq!(material_colour([128, 128, 128]), [128.0 / 255.0; 3]);
+        assert_eq!(material_colour([255, 0, 128]), [1.0, 0.0, 128.0 / 255.0]);
+    }
+
+    #[test]
+    fn a_segment_of_no_length_is_left_out() {
+        assert!(segment([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]).is_none());
+        let line = segment([0.0; 3], [0.0, 2.0, 0.0]).unwrap();
+        assert_eq!(line.length, 2.0);
+        assert_eq!(cross([0.0; 3]).len(), 3);
+    }
+}
