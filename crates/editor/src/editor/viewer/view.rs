@@ -82,8 +82,11 @@ pub fn material_colour([r, g, b]: [u8; 3]) -> [f32; 3] {
     [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
 }
 
+/// A button of the header, drawn over it (the header plane writes depth at
+/// `Z`; a button left at z 0 would be hidden under it).
 fn header_button(label: &str, on_click: Box<dyn Fn(&mut Scene)>) -> Button {
     let mut button = Button::new(Position::default(), Size::new(10.0, 24.0), on_click);
+    button.set_z_index(Z + 1.0);
     button.set_label(label);
     button.set_style(ButtonStyle::Ghost);
     button.fit(24.0);
