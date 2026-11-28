@@ -63,6 +63,31 @@ enum Drag {
     Move,
 }
 
+/// A drag begun in the view: what it does, the button held and where the
+/// cursor was last.
+#[derive(Clone, Copy)]
+struct Dragging {
+    kind: Drag,
+    button: MouseButton,
+    at: (f32, f32),
+}
+
+/// The cursor moved to `to`: the drag's kind and the movement since the
+/// last position. When the drag's button is no longer `held`, the drag is
+/// dropped and `None` comes back: its release went to a panel that comes
+/// earlier in event order (the parameters, the toolbar) and was consumed
+/// there.
+fn follow_drag(drag: &mut Option<Dragging>, held: bool, to: (f32, f32)) -> Option<(Drag, f32, f32)> {
+    let d = drag.as_mut()?;
+    if !held {
+        *drag = None;
+        return None;
+    }
+    let moved = (d.kind, to.0 - d.at.0, to.1 - d.at.1);
+    d.at = to;
+    Some(moved)
+}
+
 pub struct ViewerView {
     handle: UIElementHandle,
     state: Shared,
@@ -78,7 +103,7 @@ pub struct ViewerView {
     fit: Button,
     /// The revision the model was made for.
     model_revision: Option<u64>,
-    drag: Option<(Drag, f32, f32)>,
+    drag: Option<Dragging>,
     /// The page's background, also its clip rectangle.
     page_bg: Plane,
     /// One plane per rect of the shown page, reused; `rects_used` are drawn.
@@ -311,8 +336,10 @@ impl ViewerView {
         let [ex, ey, ez] = orbit.eye();
         let eye = Point3::new(ex, ey, ez);
         let target = Point3::new(orbit.target[0], orbit.target[1], orbit.target[2]);
+        // `bounds` has a finite radius; the clamp keeps the projection's
+        // depth terms finite all the same.
         let radius = bounds.map_or(1.0, super::radius);
-        let far = (20.0 * radius).max(200.0);
+        let far = (20.0 * radius).clamp(200.0, 1.0e6);
         let projection = cgmath::perspective(cgmath::Deg(FOV_DEG), view.w / view.h.max(1.0), NEAR, far);
         let vp = projection * Matrix4::look_at_rh(eye, target, Vector3::unit_y());
 
@@ -404,8 +431,8 @@ impl UIElement for ViewerView {
         let (title, tab) = {
             let s = self.state.borrow();
             let v = &s.viewer;
-            let title = match (&v.message, v.name.is_empty()) {
-                (Some(message), _) => message.clone(),
+            let title = match (v.message, v.name.is_empty()) {
+                (Some(message), _) => message.text(&v.name),
                 (None, true) => tr!("viewer.title").to_string(),
                 (None, false) => format!("{}   ·   {} {}", v.name, tr!("viewer.seed"), v.seed),
             };
@@ -488,18 +515,16 @@ impl UIElement for ViewerView {
                     MouseButton::Button1 | MouseButton::Button2 | MouseButton::Button3 => Drag::Move,
                     _ => return true,
                 };
-                self.drag = Some((kind, x as f32, y as f32));
+                self.drag = Some(Dragging { kind, button: *button, at: (x as f32, y as f32) });
                 true
             }
             // The release that ends a drag begun here, wherever it is.
             WindowEvent::MouseButton(_, Action::Release, _) => self.drag.take().is_some(),
             WindowEvent::CursorPos(x, y) => {
-                let Some((kind, lx, ly)) = self.drag else {
+                let held = self.drag.is_some_and(|d| window.get_mouse_button(d.button) == Action::Press);
+                let Some((kind, dx, dy)) = follow_drag(&mut self.drag, held, (*x as f32, *y as f32)) else {
                     return false;
                 };
-                let (x, y) = (*x as f32, *y as f32);
-                let (dx, dy) = (x - lx, y - ly);
-                self.drag = Some((kind, x, y));
                 let mut state = self.state.borrow_mut();
                 if page {
                     // Any drag pans a page.
@@ -589,6 +614,18 @@ mod tests {
     fn colours_go_to_the_model_as_zero_to_one() {
         assert_eq!(material_colour([128, 128, 128]), [128.0 / 255.0; 3]);
         assert_eq!(material_colour([255, 0, 128]), [1.0, 0.0, 128.0 / 255.0]);
+    }
+
+    #[test]
+    fn a_drag_whose_button_was_released_elsewhere_ends_at_the_next_move() {
+        let mut drag = Some(Dragging { kind: Drag::Turn, button: MouseButton::Button1, at: (10.0, 10.0) });
+        assert!(follow_drag(&mut drag, true, (15.0, 8.0)) == Some((Drag::Turn, 5.0, -2.0)));
+        assert_eq!(drag.unwrap().at, (15.0, 8.0));
+        // The release went to the parameter column: the next move turns
+        // nothing and is not taken.
+        assert!(follow_drag(&mut drag, false, (40.0, 8.0)).is_none());
+        assert!(drag.is_none());
+        assert!(follow_drag(&mut drag, true, (50.0, 8.0)).is_none());
     }
 
     #[test]

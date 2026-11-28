@@ -19,6 +19,7 @@ pub mod session;
 pub mod view;
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashSet},
     rc::Rc,
     time::{Duration, Instant},
@@ -131,6 +132,35 @@ impl Default for PageView {
     }
 }
 
+/// What the header says instead of the viewer's name. Kept as a kind, not
+/// as text: the header translates it when it is drawn (the language may
+/// change while it is shown) and the MCP tool says it in English.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViewerMessage {
+    /// The scripts no longer offer the open viewer.
+    Gone,
+    /// The kept settings no longer read as the viewer's: the defaults.
+    SettingsReset,
+}
+
+impl ViewerMessage {
+    /// In the editor's language, for the viewer `name`.
+    pub fn text(self, name: &str) -> String {
+        match self {
+            Self::Gone => tr!("viewer.gone", name = name),
+            Self::SettingsReset => tr!("viewer.settings_reset").to_string(),
+        }
+    }
+
+    /// In English, for the MCP tool.
+    pub fn english(self, name: &str) -> String {
+        match self {
+            Self::Gone => format!("The scripts no longer offer the viewer '{name}'"),
+            Self::SettingsReset => "The viewer's settings no longer fit its script: defaults".to_string(),
+        }
+    }
+}
+
 pub enum SeedStep {
     Previous,
     Next,
@@ -175,9 +205,29 @@ pub struct Check {
     pub codes: BTreeMap<String, (ProblemLevel, u32, Vec<u64>)>,
     /// Per tag: how many seeds per value.
     pub tags: BTreeMap<String, BTreeMap<String, u32>>,
-    /// Per number: min, sum, max.
-    pub numbers: BTreeMap<String, [f64; 3]>,
+    /// Per number: its range over the seeds that reported it.
+    pub numbers: BTreeMap<String, Spread>,
     pub ms: f32,
+    /// Counts the checks started, so a check that started and ended
+    /// between two frames is told from the one before it.
+    pub serial: u64,
+}
+
+/// One number of a check over the seeds that reported it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spread {
+    pub min: f64,
+    pub sum: f64,
+    pub max: f64,
+    /// How many seeds reported it: a seed without it (one that panicked)
+    /// does not pull the mean down.
+    pub seeds: u32,
+}
+
+impl Spread {
+    pub fn mean(&self) -> f64 {
+        self.sum / f64::from(self.seeds.max(1))
+    }
 }
 
 /// A check keeps this many failing seeds with their error.
@@ -219,10 +269,11 @@ impl Check {
             *self.tags.entry(tag.clone()).or_default().entry(value.clone()).or_default() += 1;
         }
         for (name, value) in &check.numbers {
-            let n = self.numbers.entry(name.clone()).or_insert([*value, 0.0, *value]);
-            n[0] = n[0].min(*value);
-            n[1] += *value;
-            n[2] = n[2].max(*value);
+            let n = self.numbers.entry(name.clone()).or_insert(Spread { min: *value, sum: 0.0, max: *value, seeds: 0 });
+            n.min = n.min.min(*value);
+            n.sum += *value;
+            n.max = n.max.max(*value);
+            n.seeds += 1;
         }
     }
 }
@@ -263,7 +314,7 @@ pub struct ViewerState {
     /// come, or the workspace is hidden).
     pub model_ms: Option<f32>,
     /// "gone" or "settings reset", shown in the header.
-    pub message: Option<String>,
+    pub message: Option<ViewerMessage>,
     /// The bounds the 3D camera was last fitted to.
     fitted: Option<[[f32; 3]; 2]>,
     source: Source,
@@ -274,7 +325,15 @@ pub struct ViewerState {
     /// The camera came from the session file: the first build keeps it
     /// instead of fitting.
     orbit_restored: bool,
+    /// Checks started so far (`Check::serial`).
+    checks_started: u64,
+    /// The open viewer's rows for (name, settings, script generation), or
+    /// the panic they gave: the panels ask every frame, and a panicking
+    /// script must not log a line each time.
+    rows: RefCell<Option<(RowsKey, Result<Vec<Property>, String>)>>,
 }
+
+type RowsKey = (String, String, u64);
 
 impl ViewerState {
     pub fn new(source: Source) -> Self {
@@ -302,6 +361,8 @@ impl ViewerState {
             seen_generation: (source.generation)(),
             reloaded: false,
             orbit_restored: false,
+            checks_started: 0,
+            rows: RefCell::new(None),
         }
     }
 
@@ -346,8 +407,25 @@ impl ViewerState {
         self.build_now();
     }
 
+    /// The open viewer's rows; none if it is gone or its script panicked.
     pub fn properties(&self) -> Vec<Property> {
-        self.entry().map(|e| e.properties(self.current_settings())).unwrap_or_default()
+        self.try_properties().unwrap_or_default()
+    }
+
+    /// The open viewer's rows, or the panic its script gave for them.
+    fn try_properties(&self) -> Result<Vec<Property>, String> {
+        let Some(entry) = self.entry() else {
+            return Ok(Vec::new());
+        };
+        let key = (self.name.clone(), self.current_settings().to_string(), (self.source.generation)());
+        if let Some((kept, rows)) = self.rows.borrow().as_ref() {
+            if *kept == key {
+                return rows.clone();
+            }
+        }
+        let rows = entry.try_properties(&key.1);
+        *self.rows.borrow_mut() = Some((key, rows.clone()));
+        rows
     }
 
     /// Set the row `name`; false if the viewer refused.
@@ -487,10 +565,12 @@ impl ViewerState {
         (opaque, faded.into_iter().collect())
     }
 
-    /// `output.bounds`, else the box round the parts' positions.
+    /// `output.bounds`, else the box round the parts' positions; `None`
+    /// for a box whose radius is not finite (positions near the float
+    /// range), which no camera can frame.
     pub fn bounds(&self) -> Option<[[f32; 3]; 2]> {
         let output = self.output.as_ref()?;
-        output.bounds.or_else(|| parts_bounds(output))
+        output.bounds.or_else(|| parts_bounds(output)).filter(|b| radius(*b).is_finite())
     }
 
     /// Frame everything: the 3D camera now, the page on the next draw.
@@ -548,6 +628,7 @@ impl ViewerState {
     /// Start checking `count` seeds from `from` with the settings shown.
     /// A check already running is replaced.
     pub fn start_check(&mut self, from: u64, count: u32) {
+        self.checks_started += 1;
         self.check = Some(Check {
             settings: self.current_settings().to_string(),
             from,
@@ -560,6 +641,7 @@ impl ViewerState {
             tags: BTreeMap::new(),
             numbers: BTreeMap::new(),
             ms: 0.0,
+            serial: self.checks_started,
         });
     }
 
@@ -575,6 +657,21 @@ impl ViewerState {
     /// Returns whether it built after a reload (the layer then shows the
     /// status `viewer.rebuilt`).
     pub fn tick(&mut self, shown: bool, budget: Duration) -> bool {
+        self.follow_reload();
+        let mut rebuilt = false;
+        if self.dirty && shown && !self.name.is_empty() {
+            let reloaded = self.reloaded;
+            rebuilt = self.build_now() && reloaded;
+        }
+        self.run_check(budget);
+        rebuilt
+    }
+
+    /// If the scripts were reloaded since last seen: stop the check and
+    /// mark the output to be built from the new code. `tick` and the MCP
+    /// handler call it, so a request in the frame of a reload does not
+    /// answer with the old code's output.
+    pub fn follow_reload(&mut self) {
         let generation = (self.source.generation)();
         if generation != self.seen_generation {
             self.seen_generation = generation;
@@ -584,13 +681,6 @@ impl ViewerState {
                 self.reloaded = true;
             }
         }
-        let mut rebuilt = false;
-        if self.dirty && shown && !self.name.is_empty() {
-            rebuilt = self.reloaded;
-            self.build_now();
-        }
-        self.run_check(budget);
-        rebuilt
     }
 
     /// Check seeds of the running check until `budget` is used.
@@ -625,24 +715,35 @@ impl ViewerState {
     }
 
     /// Build now, whether shown or not (`open`, the MCP handler: its answer
-    /// describes the new output).
-    pub fn build_now(&mut self) {
+    /// describes the new output). False when nothing was built: no viewer
+    /// is open, or the scripts no longer offer it.
+    pub fn build_now(&mut self) -> bool {
         self.dirty = false;
         let Some(entry) = self.entry() else {
             if !self.name.is_empty() {
-                self.message = Some(tr!("viewer.gone", name = self.name));
+                self.message = Some(ViewerMessage::Gone);
             }
-            return;
+            return false;
         };
         self.message = None;
         self.reloaded = false;
         if !entry.accepts(self.current_settings()) {
             self.settings.insert(self.name.clone(), entry.defaults());
-            self.message = Some(tr!("viewer.settings_reset").to_string());
+            self.message = Some(ViewerMessage::SettingsReset);
         }
         let start = Instant::now();
-        let output = entry.build(self.current_settings(), self.seed);
+        let mut output = entry.build(self.current_settings(), self.seed);
         self.build_ms = start.elapsed().as_secs_f32() * 1000.0;
+        if let Err(text) = self.try_properties() {
+            // The rows are empty then; say why.
+            output.problems.push(ViewerProblem {
+                level: ProblemLevel::Error,
+                code: PANIC_CODE.into(),
+                text: format!("properties: {text}"),
+                page: None,
+                point: None,
+            });
+        }
         let output = checked(output);
         self.triangles = output.parts.iter().map(|p| p.mesh.triangles.len()).sum();
         self.output = Some(Rc::new(output));
@@ -669,6 +770,7 @@ impl ViewerState {
         self.orbit_restored = false;
         self.revision += 1;
         self.model_ms = None;
+        true
     }
 }
 
@@ -697,8 +799,10 @@ fn parts_bounds(output: &ViewerOutput) -> Option<[[f32; 3]; 2]> {
 /// and an index beyond the positions is undefined behaviour in the driver:
 /// a part with a triangle index outside its positions, a position that is
 /// not finite, or a name another part has is left out, and so is a page
-/// named "3d". Each is reported as an Error problem (codes "mesh" and
-/// "page").
+/// named "3d" or one whose rectangle is not finite or has min above max.
+/// Bounds that are not finite or have min above max (an empty fold's
+/// `[MAX, MIN]`) are dropped, so the parts' box frames the camera. Each is
+/// reported as an Error problem (codes "mesh", "page" and "bounds").
 pub fn checked(mut output: ViewerOutput) -> ViewerOutput {
     let error = |code: &str, text: String| ViewerProblem {
         level: ProblemLevel::Error,
@@ -708,6 +812,13 @@ pub fn checked(mut output: ViewerOutput) -> ViewerOutput {
         point: None,
     };
     let mut problems = Vec::new();
+    if let Some(bounds @ [min, max]) = output.bounds {
+        let finite = min.iter().chain(&max).all(|v| v.is_finite());
+        if !finite || (0..3).any(|i| min[i] > max[i]) || !radius(bounds).is_finite() {
+            problems.push(error("bounds", format!("Bounds {bounds:?} left out: not a finite box with min below max")));
+            output.bounds = None;
+        }
+    }
     let mut names = HashSet::new();
     output.parts.retain(|part| {
         let vertices = part.mesh.positions.len();
@@ -735,8 +846,16 @@ pub fn checked(mut output: ViewerOutput) -> ViewerOutput {
     let mut kept = Vec::new();
     let mut index_of = Vec::new();
     for page in std::mem::take(&mut output.pages) {
-        if page.name.eq_ignore_ascii_case(TAB_3D) {
-            problems.push(error("page", format!("Page '{}' left out: the name is the 3D tab's", page.name)));
+        let finite = page.min.iter().chain(&page.max).all(|v| v.is_finite());
+        let fault = if page.name.eq_ignore_ascii_case(TAB_3D) {
+            Some("the name is the 3D tab's")
+        } else if !finite || page.min[0] > page.max[0] || page.min[1] > page.max[1] {
+            Some("its rectangle is not finite or has min above max")
+        } else {
+            None
+        };
+        if let Some(why) = fault {
+            problems.push(error("page", format!("Page '{}' left out: {why}", page.name)));
             index_of.push(None);
         } else {
             index_of.push(Some(kept.len()));
@@ -1216,12 +1335,16 @@ pub(crate) mod tests {
         v.build_now();
         OFFERED.with(|o| o.set(false));
         reload();
-        v.tick(true, Duration::from_millis(4));
+        // Nothing was built: the status must not say it was.
+        assert!(!v.tick(true, Duration::from_millis(4)));
+        v.step_seed(SeedStep::Next);
+        assert!(!v.tick(true, Duration::from_millis(4)));
         OFFERED.with(|o| o.set(true));
         assert_eq!(v.name, "Boxes");
-        assert_eq!(v.seed, 9);
+        assert_eq!(v.seed, 10);
         assert!(v.output.is_some());
-        assert!(v.message.as_ref().unwrap().contains("Boxes"));
+        assert_eq!(v.message, Some(ViewerMessage::Gone));
+        assert!(ViewerMessage::Gone.english("Boxes").contains("'Boxes'"));
         reload();
         assert!(v.tick(true, Duration::from_millis(4)));
         assert!(v.message.is_none());
@@ -1233,7 +1356,7 @@ pub(crate) mod tests {
         v.settings.insert("Boxes".into(), "(size: \"big\")".into());
         v.open("Boxes");
         assert_eq!(v.current_settings(), ViewerEntry::of::<Boxes>().defaults());
-        assert!(v.message.is_some());
+        assert_eq!(v.message, Some(ViewerMessage::SettingsReset));
         assert_eq!(v.output.as_ref().unwrap().parts.len(), 2);
     }
 
@@ -1256,7 +1379,7 @@ pub(crate) mod tests {
         assert_eq!(c.codes["odd"].0, ProblemLevel::Error);
         assert_eq!(c.codes["odd"].1, 10);
         assert_eq!(c.tags["parity"]["even"], 10);
-        assert_eq!(c.numbers["seed"], [10.0, (10..30).sum::<u64>() as f64, 29.0]);
+        assert_eq!(c.numbers["seed"], Spread { min: 10.0, sum: (10..30).sum::<u64>() as f64, max: 29.0, seeds: 20 });
     }
 
     #[test]
@@ -1298,5 +1421,90 @@ pub(crate) mod tests {
         assert_eq!(c.failed.last().unwrap().0, 3);
         assert!(c.failed.last().unwrap().1.contains("seed three"));
         assert_eq!(c.codes[PANIC_CODE].1, 1);
+        // Seeds 0 to 2 reported the number, the panicking seed did not:
+        // the mean is theirs, not pulled below the minimum.
+        let seed = c.numbers["seed"];
+        assert_eq!((seed.min, seed.max, seed.seeds), (0.0, 2.0, 3));
+        assert_eq!(seed.mean(), 1.0);
+    }
+
+    #[test]
+    fn every_check_started_has_its_own_serial() {
+        let mut v = ViewerState::new(source());
+        v.open("Odd");
+        v.start_check(0, 10);
+        v.tick(false, Duration::from_secs(1));
+        let first = v.check.as_ref().unwrap().serial;
+        v.start_check(0, 10);
+        v.tick(false, Duration::from_secs(1));
+        assert_ne!(v.check.as_ref().unwrap().serial, first);
+    }
+
+    #[test]
+    fn bounds_and_pages_that_are_not_finite_boxes_are_left_out() {
+        for bounds in [[[f32::MAX; 3], [f32::MIN; 3]], [[f32::NEG_INFINITY; 3], [f32::INFINITY; 3]], [[f32::MIN; 3], [f32::MAX; 3]]] {
+            let output = checked(ViewerOutput { bounds: Some(bounds), parts: vec![cube("a", "Body", 2.0, 255)], ..Default::default() });
+            assert_eq!(output.bounds, None, "{bounds:?}");
+            assert!(output.problems.iter().any(|p| p.code == "bounds" && p.level == ProblemLevel::Error));
+        }
+        let fine = checked(ViewerOutput { bounds: Some([[0.0; 3], [1.0; 3]]), ..Default::default() });
+        assert_eq!(fine.bounds, Some([[0.0; 3], [1.0; 3]]));
+        assert!(fine.problems.is_empty());
+        let output = checked(ViewerOutput {
+            pages: vec![
+                ViewerPage { name: "NaN".into(), max: [f32::NAN, 1.0], ..Default::default() },
+                ViewerPage { name: "Upside".into(), min: [2.0, 0.0], max: [1.0, 1.0], ..Default::default() },
+                ViewerPage { name: "Plan".into(), max: [1.0, 1.0], ..Default::default() },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(output.pages.len(), 1);
+        assert_eq!(output.problems.iter().filter(|p| p.code == "page").count(), 2);
+        // The camera falls back to the parts' box.
+        let mut v = ViewerState::new(source());
+        v.output = Some(Rc::new(checked(ViewerOutput {
+            bounds: Some([[f32::MAX; 3], [f32::MIN; 3]]),
+            parts: vec![cube("a", "Body", 2.0, 255)],
+            ..Default::default()
+        })));
+        assert_eq!(v.bounds(), Some([[-1.0; 3], [1.0; 3]]));
+        v.fit();
+        assert!(v.orbit.distance.is_finite() && v.orbit.distance < 20.0);
+        // Positions near the float range give no box at all.
+        v.output = Some(Rc::new(ViewerOutput {
+            parts: vec![cube("huge", "Body", f32::MAX, 255)],
+            ..Default::default()
+        }));
+        assert_eq!(v.bounds(), None);
+    }
+
+    #[test]
+    fn rows_that_panic_are_none_and_the_build_says_why() {
+        fn find(_: &str) -> Option<ViewerEntry> {
+            Some(ViewerEntry::of::<NoRows>())
+        }
+        struct NoRows;
+        impl Viewer for NoRows {
+            const NAME: &'static str = "NoRows";
+            type Settings = ();
+            fn properties(_: &()) -> Vec<Property> {
+                panic!("rows out of range")
+            }
+            fn set_property(_: &mut (), _: &str, _: PropertyValue) -> bool {
+                panic!("set out of range")
+            }
+            fn build(_: &(), _: u64) -> ViewerOutput {
+                ViewerOutput { parts: vec![cube("fine", "", 1.0, 255)], ..Default::default() }
+            }
+        }
+        let mut v = ViewerState::new(Source { find, names: only_boxes, generation });
+        v.open("NoRows");
+        assert!(v.properties().is_empty());
+        assert!(!v.set_property("x", PropertyValue::Bool(true)));
+        let problems = &v.output.as_ref().unwrap().problems;
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].code, PANIC_CODE);
+        assert!(problems[0].text.contains("rows out of range"), "{}", problems[0].text);
+        assert_eq!(v.output.as_ref().unwrap().parts.len(), 1);
     }
 }

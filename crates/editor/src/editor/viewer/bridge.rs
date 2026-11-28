@@ -31,6 +31,9 @@ pub struct Reply {
 /// layers, view, fit, camera, check; then answer. An error in any step
 /// leaves the changes of the steps before it in place and says so.
 pub fn request(viewer: &mut ViewerState, request: ViewerRequest) -> Result<Reply, String> {
+    // A reload installed this frame, before the viewer's tick saw it: build
+    // from the new code, not answer with the old.
+    viewer.follow_reload();
     let show = request.show.unwrap_or(
         request.viewer.is_some()
             || request.set.is_some()
@@ -74,18 +77,7 @@ pub fn request(viewer: &mut ViewerState, request: ViewerRequest) -> Result<Reply
 
     // 2. Settings, seed, step.
     if let Some(set) = &request.set {
-        let properties = viewer.properties();
-        for (name, value) in set {
-            let Some(property) = properties.iter().find(|p| p.name == *name) else {
-                let valid: Vec<String> = properties.iter().map(|p| p.name.to_string()).collect();
-                return Err(fail(changed, format!("no property '{name}'; the viewer has: {}", list(&valid))));
-            };
-            let value = property_value(property, value).map_err(|e| fail(changed, e))?;
-            if !viewer.set_property(name, value) {
-                return Err(fail(changed, format!("the viewer refused {name} = {}", set[name])));
-            }
-            changed = true;
-        }
+        set_properties(viewer, set, &mut changed).map_err(|e| fail(changed, e))?;
     }
     if let Some(seed) = &request.seed {
         let seed = parse_seed(seed).map_err(|e| fail(changed, e))?;
@@ -108,7 +100,7 @@ pub fn request(viewer: &mut ViewerState, request: ViewerRequest) -> Result<Reply
         viewer.build_now();
     }
     if viewer.output.is_none() {
-        let why = viewer.message.clone().unwrap_or_else(|| "nothing was built".into());
+        let why = viewer.message.map_or_else(|| "nothing was built".into(), |m| m.english(&viewer.name));
         return Err(fail(changed, why));
     }
 
@@ -164,6 +156,30 @@ pub fn request(viewer: &mut ViewerState, request: ViewerRequest) -> Result<Reply
     }
 
     Ok(Reply { answer: answer(viewer, request.texts == Some(true)), show })
+}
+
+/// Set the rows `set` names in the order the viewer lists them (a JSON
+/// object has no order of its own): a preset before its archetype, "size
+/// by seed" before a width. The rows are read again after each set, as
+/// setting one may change the others' values, options and read-only state,
+/// or bring rows in.
+fn set_properties(viewer: &mut ViewerState, set: &Map<String, Value>, changed: &mut bool) -> Result<(), String> {
+    let mut left: Vec<&String> = set.keys().collect();
+    while !left.is_empty() {
+        let properties = viewer.properties();
+        let next = properties.iter().find_map(|p| left.iter().position(|name| **name == p.name).map(|at| (p, at)));
+        let Some((property, at)) = next else {
+            let valid: Vec<String> = properties.iter().map(|p| p.name.to_string()).collect();
+            return Err(format!("no property '{}'; the viewer has: {}", left[0], list(&valid)));
+        };
+        let name = left.remove(at);
+        let value = property_value(property, &set[name])?;
+        if !viewer.set_property(name, value) {
+            return Err(format!("the viewer refused {name} = {}", set[name]));
+        }
+        *changed = true;
+    }
+    Ok(())
 }
 
 fn start_or_stop(viewer: &mut ViewerState, check: &ViewerCheckRequest) -> Result<(), String> {
@@ -339,7 +355,7 @@ pub fn answer(viewer: &ViewerState, texts: bool) -> Value {
         "build_ms": viewer.build_ms,
         "triangles": viewer.triangles,
         "model_ms": viewer.model_ms,
-        "message": viewer.message,
+        "message": viewer.message.map(|m| m.english(&viewer.name)),
         "note": Value::Null,
     });
     if let Some(check) = &viewer.check {
@@ -354,10 +370,7 @@ pub fn answer(viewer: &ViewerState, texts: bool) -> Value {
         let numbers: Map<String, Value> = check
             .numbers
             .iter()
-            .map(|(name, [min, sum, max])| {
-                let mean = sum / f64::from(check.done.max(1));
-                (name.clone(), json!({ "min": min, "mean": mean, "max": max }))
-            })
+            .map(|(name, n)| (name.clone(), json!({ "min": n.min, "mean": n.mean(), "max": n.max })))
             .collect();
         let failed: Vec<Value> =
             check.failed.iter().map(|(seed, error)| json!({ "seed": seed.to_string(), "error": error })).collect();
@@ -548,6 +561,118 @@ mod tests {
         request(&mut v, parse(r#"{"check":{"stop":true}}"#)).unwrap();
         assert!(v.check.as_ref().unwrap().stopped());
         assert!(request(&mut v, parse(r#"{"check":{"count":100001}}"#)).is_err());
+    }
+
+    use ferrite::core::viewer::{Viewer, ViewerEntry, ViewerOutput};
+    use ferrite::serde::{Deserialize, Serialize};
+
+    use super::super::{tests::GENERATION, Source};
+
+    #[derive(Serialize, Deserialize, Default, Clone)]
+    #[serde(crate = "ferrite::serde", default)]
+    struct HouseSettings {
+        preset: String,
+        archetype: String,
+        free: bool,
+        width: f32,
+    }
+
+    /// Rows that depend on each other as the Houses viewer's do: the
+    /// archetypes are the preset's (a new preset resets the archetype),
+    /// and the width is read only until "free" is set.
+    struct House;
+
+    impl Viewer for House {
+        const NAME: &'static str = "House";
+        type Settings = HouseSettings;
+        fn properties(s: &HouseSettings) -> Vec<Property> {
+            let archetypes = if s.preset == "Flats" { vec!["", "Block", "Tower"] } else { vec!["", "Row"] };
+            let width = Property::float("width", s.width);
+            vec![
+                Property::choice("preset", s.preset.clone(), vec!["".into(), "Terraced".into(), "Flats".into()]),
+                Property::choice("archetype", s.archetype.clone(), archetypes.into_iter().map(String::from).collect()),
+                Property::bool("free", s.free),
+                if s.free { width } else { width.read_only() },
+            ]
+        }
+        fn set_property(s: &mut HouseSettings, name: &str, value: PropertyValue) -> bool {
+            match (name, value) {
+                ("preset", PropertyValue::Text(v)) => {
+                    s.preset = v;
+                    s.archetype = String::new();
+                }
+                ("archetype", PropertyValue::Text(v)) => s.archetype = v,
+                ("free", PropertyValue::Bool(v)) => s.free = v,
+                ("width", PropertyValue::Float(v)) if s.free => s.width = v,
+                _ => return false,
+            }
+            true
+        }
+        fn build(_: &HouseSettings, _: u64) -> ViewerOutput {
+            ViewerOutput::default()
+        }
+    }
+
+    fn house_source() -> Source {
+        fn find(name: &str) -> Option<ViewerEntry> {
+            (name == "House").then(ViewerEntry::of::<House>)
+        }
+        fn names() -> Vec<String> {
+            vec!["House".into()]
+        }
+        fn generation() -> u64 {
+            0
+        }
+        Source { find, names, generation }
+    }
+
+    #[test]
+    fn set_reads_the_rows_again_after_each_value() {
+        let mut v = ViewerState::new(house_source());
+        // "width" is read only until "free" is set in the same request.
+        request(&mut v, parse(r#"{"set":{"free":true,"width":7}}"#)).unwrap();
+        assert_eq!(v.properties()[3].value, PropertyValue::Float(7.0));
+        // "Tower" is one of the Flats' archetypes, not the Terraced ones'.
+        request(&mut v, parse(r#"{"set":{"preset":"Terraced"}}"#)).unwrap();
+        request(&mut v, parse(r#"{"set":{"preset":"Flats","archetype":"Tower"}}"#)).unwrap();
+        assert_eq!(v.properties()[1].value, PropertyValue::Text("Tower".into()));
+    }
+
+    #[test]
+    fn set_applies_in_the_order_the_viewer_lists_its_rows() {
+        let mut v = ViewerState::new(house_source());
+        // "archetype" sorts before "preset" in the JSON object; set first,
+        // the preset would reset it.
+        let reply = request(&mut v, parse(r#"{"set":{"archetype":"Block","preset":"Flats"}}"#)).unwrap();
+        assert_eq!(reply.answer["properties"][0]["value"], json!("Flats"));
+        assert_eq!(reply.answer["properties"][1]["value"], json!("Block"));
+        // A name the rows never have is still an error that lists them.
+        let error = request(&mut v, parse(r#"{"set":{"preset":"Terraced","colour":1}}"#)).err().unwrap();
+        assert!(error.contains("no property 'colour'") && error.contains("preset, archetype, free, width"), "{error}");
+        assert!(error.contains("before it"), "{error}");
+    }
+
+    #[test]
+    fn a_request_in_the_frame_of_a_reload_builds_from_the_new_code() {
+        let mut v = opened();
+        let revision = v.revision;
+        GENERATION.with(|g| g.set(g.get() + 1));
+        // The tick has not run yet: the request sees the reload itself.
+        request(&mut v, parse(r#"{"check":{"count":5}}"#)).unwrap();
+        assert_eq!(v.revision, revision + 1);
+        assert!(!v.dirty);
+        // And the check it started is not stopped by the tick that follows.
+        v.tick(false, Duration::from_secs(5));
+        let c = v.check.as_ref().unwrap();
+        assert_eq!(c.done, 5);
+        assert!(!c.stopped());
+    }
+
+    #[test]
+    fn the_message_is_english_whatever_the_language() {
+        let mut v = opened();
+        v.message = Some(super::super::ViewerMessage::SettingsReset);
+        assert_eq!(answer(&v, false)["message"], json!("The viewer's settings no longer fit its script: defaults"));
     }
 
     #[test]

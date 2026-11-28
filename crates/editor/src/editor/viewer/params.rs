@@ -2,11 +2,17 @@
 //! viewer's parameters (`Viewer::properties`), its layers, the check over
 //! many seeds, the output's numbers and its problems.
 //!
-//! Rows are made again only when their shape changes (another viewer,
+//! The column is made of parts (`Part`), each in its own `Slot`. A part's
+//! rows are made again only when its own shape changes (another viewer,
 //! other property names or options, other layers, other stat names,
-//! another problem count, a check started or finished, another width);
-//! values are synced every frame, so stepping seeds keeps the focus and the
-//! scroll position.
+//! another problem count, a check started or finished), and not while the
+//! focused field is in it; the other parts stay as they are. Values are
+//! synced every frame. So typing a seed whose build has another number of
+//! problems keeps the seed field focused (its next digits are typed, not
+//! taken as layer keys), and stepping seeds keeps the scroll position.
+//! Only another width makes the whole column again.
+
+use std::{cell::RefCell, rc::Rc};
 
 use ferrite::core::{
     entity::component::{Property, PropertyValue},
@@ -18,6 +24,7 @@ use ferrite::core::{
 };
 use ferrite_ui::ui::{
     element_handle::UIElementHandle,
+    focus,
     elements::{
         button::{Button, ButtonStyle},
         dropdown::Dropdown,
@@ -47,6 +54,10 @@ const LINE_HEIGHT: f32 = 20.0;
 /// The name column of the Numbers and range rows: stat names are longer
 /// than the parameters'.
 const NUMBER_COLUMN: f32 = 140.0;
+/// The width the count field leaves for the Check / Stop button beside it.
+const CHECK_BUTTON_W: f32 = 64.0;
+/// The space between rows of a `Section`, kept between the result rows.
+const SECTION_GAP: f32 = 6.0;
 
 /// One parameter's widget source and the value last written to it.
 enum Field {
@@ -92,6 +103,7 @@ impl RowShape {
     }
 }
 
+/// What the parts' rows were made for.
 #[derive(Clone, PartialEq)]
 struct BuiltFor {
     viewers: Vec<String>,
@@ -100,10 +112,58 @@ struct BuiltFor {
     layers: Vec<String>,
     stats: Vec<String>,
     problems: usize,
-    /// The check's start and size, whether it runs, and when it does not,
-    /// how far it came: the result rows change only with these.
-    check: Option<(u64, u32, bool, u32)>,
-    width: i32,
+    /// The check's serial (one per start, so a check that started and
+    /// ended between two frames is a new one), whether it runs, and when
+    /// it does not, how far it came: the result rows change only with
+    /// these.
+    check: Option<(u64, bool, u32)>,
+}
+
+/// The parts of the column, top to bottom, each made again on its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Part {
+    /// The viewer dropdown and the seed.
+    Top,
+    Parameters,
+    Layers,
+    /// Check or Stop, beside the count field (which is never made again).
+    CheckButton,
+    /// The check's progress or its result rows.
+    CheckResults,
+    Numbers,
+    Problems,
+}
+
+impl Part {
+    const ALL: [Part; 7] =
+        [Part::Top, Part::Parameters, Part::Layers, Part::CheckButton, Part::CheckResults, Part::Numbers, Part::Problems];
+
+    /// Whether rows made for `a` show `b` as well.
+    fn same(self, a: &BuiltFor, b: &BuiltFor) -> bool {
+        match self {
+            Part::Top => a.viewers == b.viewers && a.viewer == b.viewer,
+            Part::Parameters => a.viewer == b.viewer && a.rows == b.rows,
+            Part::Layers => a.viewer == b.viewer && a.layers == b.layers,
+            Part::CheckButton => a.check.map(|c| c.1) == b.check.map(|c| c.1),
+            Part::CheckResults => a.check == b.check,
+            Part::Numbers => a.stats == b.stats,
+            Part::Problems => a.problems == b.problems,
+        }
+    }
+}
+
+/// The parts to make again for `wanted`: those whose shape changed since
+/// they were made (`built`, by `Part::ALL` index), except a part that holds
+/// the focused field (`focused`): it waits until the field lets go, so a
+/// rebuild never happens under the user's typing.
+fn stale_parts(built: &[Option<BuiltFor>], wanted: &BuiltFor, focused: impl Fn(Part) -> bool) -> Vec<Part> {
+    Part::ALL
+        .into_iter()
+        .enumerate()
+        .filter(|(i, part)| !built[*i].as_ref().is_some_and(|b| part.same(b, wanted)))
+        .map(|(_, part)| part)
+        .filter(|part| !focused(*part))
+        .collect()
 }
 
 pub struct ViewerParams {
@@ -111,6 +171,9 @@ pub struct ViewerParams {
     state: Shared,
     panel: Panel,
     body: ScrollArea,
+    /// Per part (by `Part::ALL` index): its slot's handle and where new
+    /// rows are handed to it. Empty while the column shows "no viewers".
+    slots: Vec<(UIElementHandle, Incoming)>,
     bindings: Vec<Binding>,
     /// The viewer dropdown's index and the names it lists.
     viewer_choice: Option<(DataSource<u32>, u32, Vec<String>)>,
@@ -126,7 +189,10 @@ pub struct ViewerParams {
     /// The values of the Numbers rows: one per stat, then build, model and
     /// triangles.
     numbers: Vec<DataSource<String>>,
-    built_for: Option<BuiltFor>,
+    /// The width and the "no viewers" state the column was made for.
+    frame: Option<(i32, bool)>,
+    /// Per part (by `Part::ALL` index), what its rows were made for.
+    built: Vec<Option<BuiltFor>>,
 }
 
 fn round3(v: f32) -> f32 {
@@ -168,7 +234,9 @@ impl ViewerParams {
             check_count: DataSource::new(DEFAULT_CHECK_COUNT),
             check_progress: DataSource::new(String::new()),
             numbers: Vec::new(),
-            built_for: None,
+            frame: None,
+            built: vec![None; Part::ALL.len()],
+            slots: Vec::new(),
         }
     }
 
@@ -179,7 +247,7 @@ impl ViewerParams {
         Rect { x: h.x.min(i.x), y: h.y.min(i.y), w: h.w.max(i.w), h: (i.y + i.h).max(h.y + h.h) - h.y.min(i.y) }
     }
 
-    fn wanted(&self, width: f32) -> BuiltFor {
+    fn wanted(&self) -> BuiltFor {
         let s = self.state.borrow();
         let v = &s.viewer;
         BuiltFor {
@@ -189,26 +257,103 @@ impl ViewerParams {
             layers: v.layer_names(),
             stats: v.output.as_ref().map_or(Vec::new(), |o| o.stats.iter().map(|s| s.name.clone()).collect()),
             problems: v.output.as_ref().map_or(0, |o| o.problems.len()),
-            check: v.check.as_ref().map(|c| (c.from, c.count, c.running, if c.running { 0 } else { c.done })),
-            width: width as i32,
+            check: v.check.as_ref().map(|c| (c.serial, c.running, if c.running { 0 } else { c.done })),
         }
     }
 
-    fn rebuild(&mut self, built: &BuiltFor) {
+    fn width(&self) -> f32 {
+        (self.rect().w - 24.0).max(220.0)
+    }
+
+    fn value_w(&self) -> f32 {
+        self.width() - LABEL_COLUMN - 16.0
+    }
+
+    /// Make the column again: a slot per part (filled by `fill`), the
+    /// check's section with its count field around two of them; or the
+    /// line that says the scripts offer no viewers.
+    fn rebuild_frame(&mut self, nothing: bool) {
         self.body.clear();
+        self.slots.clear();
+        self.built = vec![None; Part::ALL.len()];
         self.bindings.clear();
         self.layer_boxes.clear();
+        self.numbers.clear();
         self.viewer_choice = None;
-        let width = (self.rect().w - 24.0).max(220.0);
-        let value_w = width - LABEL_COLUMN - 16.0;
-        if built.viewers.is_empty() && built.viewer.is_empty() {
+        if nothing {
             self.body.add_child(Box::new(Label::muted(tr!("viewer.none"), theme::FONT_SIZE)));
             self.body.set_z_index(2.0);
             return;
         }
+        // The scroll area orders its children by handle, that is by when
+        // they were made: everything is made top to bottom.
+        let mut check: Option<Section> = None;
+        let mut button: Option<Box<dyn UIElement>> = None;
+        for part in Part::ALL {
+            if part == Part::CheckButton {
+                check = Some(Section::new(tr!("viewer.section.check"), Some(icons::CHECK), self.width()));
+            }
+            let (slot, incoming) = Slot::new(if part == Part::CheckResults { SECTION_GAP } else { 0.0 });
+            self.slots.push((*slot.get_handle(), incoming));
+            match (part, check.as_mut()) {
+                (Part::CheckButton, _) => button = Some(Box::new(slot)),
+                (Part::CheckResults, Some(section)) => {
+                    // Count, Check or Stop, then the results.
+                    let input_w = (self.value_w() - CHECK_BUTTON_W - 8.0).clamp(60.0, 120.0);
+                    let input = UI::input_sized(self.check_count.clone(), Size::new(input_w, 24.0));
+                    let mut widgets: Vec<Box<dyn UIElement>> = vec![input];
+                    widgets.extend(button.take());
+                    section.add_child(Box::new(FieldRow::new(tr!("viewer.check.count"), widgets)));
+                    section.add_child(Box::new(slot));
+                    if let Some(section) = check.take() {
+                        self.body.add_child(Box::new(section));
+                    }
+                }
+                _ => self.body.add_child(Box::new(slot)),
+            }
+        }
+        self.body.set_z_index(2.0);
+    }
 
-        // Which viewer and the seed.
-        let mut section = Section::new(tr!("viewer.section.viewer"), Some(icons::EYE), width);
+    /// Hand `elements` to `part`'s slot.
+    fn put(&self, part: Part, elements: Vec<Box<dyn UIElement>>) {
+        let index = Part::ALL.iter().position(|p| *p == part).unwrap_or(0);
+        if let Some((_, incoming)) = self.slots.get(index) {
+            *incoming.borrow_mut() = Some(elements);
+        }
+    }
+
+    /// Whether the focused field is in `part`'s slot.
+    fn holds_focus(&self, part: Part) -> bool {
+        let Some(owner) = focus::owner() else {
+            return false;
+        };
+        let index = Part::ALL.iter().position(|p| *p == part).unwrap_or(0);
+        self.slots
+            .get(index)
+            .and_then(|(handle, _)| self.body.get_child(handle))
+            .is_some_and(|slot| slot.contains_child(&owner))
+    }
+
+    /// Make `part`'s rows for `built`.
+    fn fill(&mut self, part: Part, built: &BuiltFor) {
+        let elements = match part {
+            Part::Top => vec![self.top_section(built)],
+            Part::Parameters => self.parameters_section(),
+            Part::Layers => self.layers_section(built),
+            Part::CheckButton => vec![self.check_button()],
+            Part::CheckResults => self.check_results(),
+            Part::Numbers => vec![self.numbers_section(built)],
+            Part::Problems => vec![self.problems_section(built)],
+        };
+        self.put(part, elements);
+    }
+
+    /// Which viewer and the seed.
+    fn top_section(&mut self, built: &BuiltFor) -> Box<dyn UIElement> {
+        let value_w = self.value_w();
+        let mut section = Section::new(tr!("viewer.section.viewer"), Some(icons::EYE), self.width());
+        self.viewer_choice = None;
         if built.viewers.len() > 1 {
             let index = built.viewers.iter().position(|n| *n == built.viewer).unwrap_or(0) as u32;
             let source = DataSource::new(index);
@@ -229,49 +374,48 @@ impl ViewerParams {
         self.seed_last = (seed.to_string(), seed);
         let input = UI::input_sized(self.seed_text.clone(), Size::new((value_w - buttons_w).max(60.0), 24.0));
         section.add_child(Box::new(FieldRow::new(tr!("viewer.seed"), vec![previous, input, next, random])));
-        self.body.add_child(Box::new(section));
-
-        // The viewer's parameters.
-        let properties = self.state.borrow().viewer.properties();
-        if !properties.is_empty() {
-            let mut section = Section::new(tr!("viewer.section.parameters"), Some(icons::SLIDERS), width);
-            for property in properties {
-                section.add_child(self.add_property(property, value_w));
-            }
-            self.body.add_child(Box::new(section));
-        }
-
-        // Its layers.
-        if !built.layers.is_empty() {
-            let mut section = Section::new(tr!("viewer.section.layers"), Some(icons::LAYERS), width);
-            for name in &built.layers {
-                let shown = self.state.borrow().viewer.layer_shown(name);
-                let source = DataSource::new(shown);
-                section.add_child(Box::new(FieldRow::new(name, vec![UI::checkbox(source.clone())])));
-                self.layer_boxes.push((name.clone(), source, shown));
-            }
-            self.body.add_child(Box::new(section));
-        }
-
-        // The check over many seeds, the numbers, the problems.
-        let check = self.check_section(width, value_w);
-        self.body.add_child(Box::new(check));
-        let numbers = self.numbers_section(built, width);
-        self.body.add_child(Box::new(numbers));
-        let problems = self.problems_section(built, width);
-        self.body.add_child(Box::new(problems));
-        self.body.set_z_index(2.0);
+        Box::new(section)
     }
 
-    /// Count, Check or Stop, then the progress or the result rows.
-    fn check_section(&mut self, width: f32, value_w: f32) -> Section {
-        let mut section = Section::new(tr!("viewer.section.check"), Some(icons::CHECK), width);
+    /// The viewer's parameters; nothing when it has none.
+    fn parameters_section(&mut self) -> Vec<Box<dyn UIElement>> {
+        self.bindings.clear();
+        let properties = self.state.borrow().viewer.properties();
+        if properties.is_empty() {
+            return Vec::new();
+        }
+        let value_w = self.value_w();
+        let mut section = Section::new(tr!("viewer.section.parameters"), Some(icons::SLIDERS), self.width());
+        for property in properties {
+            section.add_child(self.add_property(property, value_w));
+        }
+        vec![Box::new(section)]
+    }
+
+    /// The output's layers; nothing when it lists none.
+    fn layers_section(&mut self, built: &BuiltFor) -> Vec<Box<dyn UIElement>> {
+        self.layer_boxes.clear();
+        if built.layers.is_empty() {
+            return Vec::new();
+        }
+        let mut section = Section::new(tr!("viewer.section.layers"), Some(icons::LAYERS), self.width());
+        for name in &built.layers {
+            let shown = self.state.borrow().viewer.layer_shown(name);
+            let source = DataSource::new(shown);
+            section.add_child(Box::new(FieldRow::new(name, vec![UI::checkbox(source.clone())])));
+            self.layer_boxes.push((name.clone(), source, shown));
+        }
+        vec![Box::new(section)]
+    }
+
+    /// Check, or Stop while a check runs.
+    fn check_button(&self) -> Box<dyn UIElement> {
         let running = self.state.borrow().viewer.check.as_ref().is_some_and(|c| c.running);
         let state = self.state.clone();
         let count = self.check_count.clone();
         let mut button = Button::new(
             Position::default(),
-            Size::new(10.0, 24.0),
+            Size::new(CHECK_BUTTON_W, 24.0),
             Box::new(move |_| {
                 let mut s = state.borrow_mut();
                 let v = &mut s.viewer;
@@ -287,17 +431,21 @@ impl ViewerParams {
         button.set_style(if running { ButtonStyle::Secondary } else { ButtonStyle::Primary });
         button.set_label(if running { tr!("viewer.check.stop") } else { tr!("viewer.check.run") });
         button.fit(24.0);
-        let input = UI::input_sized(self.check_count.clone(), Size::new((value_w - button.get_size().width - 8.0).clamp(60.0, 120.0), 24.0));
-        section.add_child(Box::new(FieldRow::new(tr!("viewer.check.count"), vec![input, Box::new(button)])));
+        Box::new(button)
+    }
 
+    /// The progress line while the check runs, else its result rows.
+    fn check_results(&self) -> Vec<Box<dyn UIElement>> {
+        let width = self.width();
+        let mut rows: Vec<Box<dyn UIElement>> = Vec::new();
         let s = self.state.borrow();
         let Some(check) = &s.viewer.check else {
-            return section;
+            return rows;
         };
         if check.running {
             self.check_progress.write(progress(check));
-            section.add_child(Box::new(Label::bound(self.check_progress.clone(), theme::FONT_SIZE_SMALL + 0.5)));
-            return section;
+            rows.push(Box::new(Label::bound(self.check_progress.clone(), theme::FONT_SIZE_SMALL + 0.5)));
+            return rows;
         }
         for line in result_lines(check) {
             let mut label = Label::new(line, theme::FONT_SIZE_SMALL + 0.5);
@@ -305,11 +453,11 @@ impl ViewerParams {
             if check.failed_total > 0 {
                 label.set_color(theme::DANGER);
             }
-            section.add_child(Box::new(label));
+            rows.push(Box::new(label));
         }
         let text_w = width - 16.0;
         if !check.codes.is_empty() {
-            section.add_child(Box::new(Label::muted(tr!("viewer.check.codes"), theme::FONT_SIZE_SMALL)));
+            rows.push(Box::new(Label::muted(tr!("viewer.check.codes"), theme::FONT_SIZE_SMALL)));
             for (code, (level, count, seeds)) in &check.codes {
                 let first = seeds.first().copied();
                 let state = self.state.clone();
@@ -323,7 +471,7 @@ impl ViewerParams {
                         }
                     }),
                 );
-                section.add_child(Box::new(row));
+                rows.push(Box::new(row));
             }
         }
         for (seed, error) in &check.failed {
@@ -338,27 +486,27 @@ impl ViewerParams {
             button.set_label(&cut(&format!("{seed}: {error}"), 48));
             button.set_tooltip(tr!("viewer.check.show_tip"));
             button.fit(22.0);
-            section.add_child(Box::new(button));
+            rows.push(Box::new(button));
         }
         for (tag, values) in &check.tags {
             let text = values.iter().map(|(value, n)| format!("{value} {n}")).collect::<Vec<_>>().join(", ");
             let mut label = Label::muted(format!("{tag}: {text}"), theme::FONT_SIZE_SMALL);
             label.set_max_width(Some(text_w));
-            section.add_child(Box::new(label));
+            rows.push(Box::new(label));
         }
         if !check.numbers.is_empty() {
-            section.add_child(Box::new(Label::muted(tr!("viewer.check.range"), theme::FONT_SIZE_SMALL)));
-            for (name, [min, sum, max]) in &check.numbers {
-                let mean = sum / f64::from(check.done.max(1));
-                let value = Label::new(format!("{} / {} / {}", number(*min), number(mean), number(*max)), theme::FONT_SIZE_SMALL);
-                section.add_child(Box::new(FieldRow::with_label_width(name, NUMBER_COLUMN, vec![Box::new(value)])));
+            rows.push(Box::new(Label::muted(tr!("viewer.check.range"), theme::FONT_SIZE_SMALL)));
+            for (name, n) in &check.numbers {
+                let value = Label::new(format!("{} / {} / {}", number(n.min), number(n.mean()), number(n.max)), theme::FONT_SIZE_SMALL);
+                rows.push(Box::new(FieldRow::with_label_width(name, NUMBER_COLUMN, vec![Box::new(value)])));
             }
         }
-        section
+        rows
     }
 
     /// The output's stats, then the editor's own rows.
-    fn numbers_section(&mut self, built: &BuiltFor, width: f32) -> Section {
+    fn numbers_section(&mut self, built: &BuiltFor) -> Box<dyn UIElement> {
+        let width = self.width();
         let mut section = Section::new(tr!("viewer.section.numbers"), Some(icons::GAUGE), width);
         self.numbers.clear();
         let names = built
@@ -373,11 +521,12 @@ impl ViewerParams {
             section.add_child(Box::new(FieldRow::with_label_width(name, NUMBER_COLUMN, vec![Box::new(label)])));
             self.numbers.push(source);
         }
-        section
+        Box::new(section)
     }
 
     /// One row per problem; a click on one with a page shows it there.
-    fn problems_section(&mut self, built: &BuiltFor, width: f32) -> Section {
+    fn problems_section(&self, built: &BuiltFor) -> Box<dyn UIElement> {
+        let width = self.width();
         let title = tr!("viewer.section.problems", count = built.problems);
         let mut section = Section::new(&title, Some(icons::CIRCLE_ALERT), width);
         if built.problems == 0 {
@@ -386,7 +535,7 @@ impl ViewerParams {
         for index in 0..built.problems {
             section.add_child(Box::new(ClickLabel::problem(self.state.clone(), index, width - 16.0)));
         }
-        section
+        Box::new(section)
     }
 
     /// A row for `property`.
@@ -741,6 +890,159 @@ impl UIElement for ClickLabel {
     }
 }
 
+/// Where `ViewerParams` hands a slot its new elements.
+type Incoming = Rc<RefCell<Option<Vec<Box<dyn UIElement>>>>>;
+
+/// A place in the column whose elements are replaced as a whole when its
+/// part's shape changes, while the elements around it stay (and with them
+/// a focused field). Its elements are stacked top to bottom, `gap` apart;
+/// new ones handed in through its `Incoming` take their place on the next
+/// update.
+struct Slot {
+    handle: UIElementHandle,
+    offset: Offset,
+    size: Size,
+    z: f32,
+    gap: f32,
+    children: Vec<Box<dyn UIElement>>,
+    incoming: Incoming,
+}
+
+impl Slot {
+    fn new(gap: f32) -> (Self, Incoming) {
+        let incoming: Incoming = Rc::new(RefCell::new(None));
+        let slot = Self {
+            handle: UIElementHandle::new(),
+            offset: Offset::default(),
+            size: Size::new(0.0, 0.0),
+            z: 0.0,
+            gap,
+            children: Vec::new(),
+            incoming: incoming.clone(),
+        };
+        (slot, incoming)
+    }
+
+    /// Put the children below each other and measure them.
+    fn layout(&mut self) {
+        let mut y = self.offset.y;
+        let mut width: f32 = 0.0;
+        for (i, child) in self.children.iter_mut().enumerate() {
+            if i > 0 {
+                y += self.gap;
+            }
+            let target = Offset { x: self.offset.x, y };
+            if *child.get_offset() != target {
+                child.set_offset(target);
+            }
+            let size = *child.get_size();
+            y += size.height;
+            width = width.max(size.width);
+        }
+        self.size = Size::new(width, y - self.offset.y);
+    }
+}
+
+impl UIElement for Slot {
+    fn update(&mut self, scene: &mut Scene) {
+        if let Some(children) = self.incoming.borrow_mut().take() {
+            self.children = children;
+            for child in &mut self.children {
+                child.set_z_index(self.z);
+            }
+        }
+        self.layout();
+        for child in &mut self.children {
+            child.update(scene);
+        }
+        // Children measure themselves in their update.
+        self.layout();
+    }
+
+    fn render(&self) {
+        for child in &self.children {
+            child.render();
+        }
+    }
+
+    fn render_overlay(&self) {
+        for child in &self.children {
+            child.render_overlay();
+        }
+    }
+
+    fn handle_events(&mut self, scene: &mut Scene, window: &mut glfw::Window, glfw: &mut Glfw, event: &WindowEvent) -> bool {
+        // Every child sees cursor moves (hover); other events stop at the
+        // first child that takes them.
+        let mut handled = false;
+        for child in &mut self.children {
+            if child.handle_events(scene, window, glfw, event) {
+                handled = true;
+                if !matches!(event, WindowEvent::CursorPos(..)) {
+                    break;
+                }
+            }
+        }
+        handled
+    }
+
+    fn add_child(&mut self, child: Box<dyn UIElement>) {
+        self.children.push(child);
+    }
+    fn add_child_to(&mut self, parent: UIElementHandle, child: Box<dyn UIElement>) {
+        if let Some(c) = self.children.iter_mut().find(|c| *c.get_handle() == parent || c.contains_child(&parent)) {
+            if *c.get_handle() == parent {
+                c.add_child(child);
+            } else {
+                c.add_child_to(parent, child);
+            }
+        }
+    }
+    fn contains_child(&self, handle: &UIElementHandle) -> bool {
+        self.children.iter().any(|c| c.get_handle() == handle || c.contains_child(handle))
+    }
+    fn get_child(&self, handle: &UIElementHandle) -> Option<&Box<dyn UIElement>> {
+        for c in &self.children {
+            if c.get_handle() == handle {
+                return Some(c);
+            }
+            if let Some(found) = c.get_child(handle) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    fn get_child_mut(&mut self, handle: &UIElementHandle) -> Option<&mut Box<dyn UIElement>> {
+        for c in &mut self.children {
+            if c.get_handle() == handle {
+                return Some(c);
+            }
+            if let Some(found) = c.get_child_mut(handle) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    fn get_handle(&self) -> &UIElementHandle {
+        &self.handle
+    }
+    fn get_offset(&self) -> &Offset {
+        &self.offset
+    }
+    fn set_offset(&mut self, offset: Offset) {
+        self.offset = offset;
+    }
+    fn get_size(&self) -> &Size {
+        &self.size
+    }
+    fn set_z_index(&mut self, z: f32) {
+        self.z = z;
+        for child in &mut self.children {
+            child.set_z_index(z);
+        }
+    }
+}
+
 fn display(value: &PropertyValue) -> String {
     match value {
         PropertyValue::Float(v) => format!("{v:.3}"),
@@ -753,15 +1055,23 @@ fn display(value: &PropertyValue) -> String {
 impl UIElement for ViewerParams {
     fn update(&mut self, scene: &mut Scene) {
         let rect = self.rect();
-        let wanted = self.wanted(rect.w);
+        let wanted = self.wanted();
         self.panel.set_size(Size::new(rect.w, rect.h));
         self.panel.set_position(Position::new(rect.x, rect.y, 0.0));
         let header = self.panel.header_height();
         self.body.set_position(Position::new(rect.x + 4.0, rect.y + header + 4.0, 0.0));
         self.body.set_size(Size::new((rect.w - 8.0).max(10.0), (rect.h - header - 8.0).max(10.0)));
-        if self.built_for.as_ref() != Some(&wanted) {
-            self.rebuild(&wanted);
-            self.built_for = Some(wanted);
+        let frame = (rect.w as i32, wanted.viewers.is_empty() && wanted.viewer.is_empty());
+        if self.frame != Some(frame) {
+            self.rebuild_frame(frame.1);
+            self.frame = Some(frame);
+        }
+        if !frame.1 {
+            for part in stale_parts(&self.built, &wanted, |part| self.holds_focus(part)) {
+                self.fill(part, &wanted);
+                let index = Part::ALL.iter().position(|p| *p == part).unwrap_or(0);
+                self.built[index] = Some(wanted.clone());
+            }
         }
         self.sync();
         self.panel.update(scene);
@@ -812,5 +1122,71 @@ impl UIElement for ViewerParams {
     fn set_z_index(&mut self, z: f32) {
         self.panel.set_z_index(z);
         self.body.set_z_index(z + 2.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn built(problems: usize, check: Option<(u64, bool, u32)>) -> BuiltFor {
+        BuiltFor {
+            viewers: vec!["Houses".into()],
+            viewer: "Houses".into(),
+            rows: vec![RowShape {
+                name: "width (m)".into(),
+                kind: 0,
+                read_only: false,
+                action: false,
+                range: Some((5.0, 9.0)),
+                options: None,
+            }],
+            layers: vec!["Ground".into()],
+            stats: vec!["rooms".into()],
+            problems,
+            check,
+        }
+    }
+
+    fn all(b: &BuiltFor) -> Vec<Option<BuiltFor>> {
+        vec![Some(b.clone()); Part::ALL.len()]
+    }
+
+    #[test]
+    fn a_new_problem_count_makes_only_the_problems_again() {
+        let before = built(0, None);
+        // A typed seed whose build has a note: the seed field's part stays.
+        assert_eq!(stale_parts(&all(&before), &built(1, None), |_| false), [Part::Problems]);
+        assert!(stale_parts(&all(&before), &before, |_| false).is_empty());
+        let mut layers = before.clone();
+        layers.layers.push("Upper".into());
+        assert_eq!(stale_parts(&all(&before), &layers, |_| false), [Part::Layers]);
+        let mut viewer = before.clone();
+        viewer.viewer = "Boxes".into();
+        assert_eq!(stale_parts(&all(&before), &viewer, |_| false), [Part::Top, Part::Parameters, Part::Layers]);
+    }
+
+    #[test]
+    fn a_part_holding_the_focused_field_waits() {
+        let before = built(0, None);
+        let mut rows = built(2, None);
+        rows.rows[0].range = Some((5.0, 12.0));
+        let focused = |part| part == Part::Parameters;
+        assert_eq!(stale_parts(&all(&before), &rows, focused), [Part::Problems]);
+        // Once the field lets go, it is made again.
+        assert_eq!(stale_parts(&all(&before), &rows, |_| false), [Part::Parameters, Part::Problems]);
+        // Nothing made yet: every part.
+        assert_eq!(stale_parts(&vec![None; Part::ALL.len()], &before, |_| false).len(), Part::ALL.len());
+    }
+
+    #[test]
+    fn a_check_that_started_and_ended_between_two_frames_is_shown() {
+        // The same seeds, done both times: only the serial tells them apart.
+        let before = built(0, Some((1, false, 100)));
+        let again = built(0, Some((2, false, 100)));
+        assert_eq!(stale_parts(&all(&before), &again, |_| false), [Part::CheckResults]);
+        // Starting and stopping changes the button too.
+        let running = built(0, Some((3, true, 0)));
+        assert_eq!(stale_parts(&all(&again), &running, |_| false), [Part::CheckButton, Part::CheckResults]);
     }
 }

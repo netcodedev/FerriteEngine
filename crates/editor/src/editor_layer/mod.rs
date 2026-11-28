@@ -132,8 +132,12 @@ impl EditorLayer {
             state.project_name = project.name().to_string();
         }
         // Seed, tab, layers and camera of the viewer, kept per machine.
+        // Without the file nothing is applied, so the first build fits.
         let session = Session::load(project.dir());
-        session.apply(&mut state.borrow_mut().viewer);
+        if let Some(session) = &session {
+            session.apply(&mut state.borrow_mut().viewer);
+        }
+        let session = session.unwrap_or_default();
         for problem in &prepared.asset_problems {
             log::warn!("assets: {problem}");
         }

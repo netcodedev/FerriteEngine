@@ -80,17 +80,17 @@ impl Session {
         project_dir.join(FILE)
     }
 
-    /// The session kept for the project in `project_dir`; the defaults
-    /// when there is none or it cannot be read.
-    pub fn load(project_dir: &Path) -> Self {
-        std::fs::read_to_string(Self::path(project_dir))
-            .ok()
-            .map_or_else(Self::default, |text| Self::from_text(&text))
+    /// The session kept for the project in `project_dir`; `None` when
+    /// there is none or it cannot be read. Then nothing is applied, and the
+    /// first build fits the camera instead of keeping a camera that was
+    /// never the user's.
+    pub fn load(project_dir: &Path) -> Option<Self> {
+        Self::from_text(&std::fs::read_to_string(Self::path(project_dir)).ok()?)
     }
 
-    /// `text` as a session; the defaults when it does not read as one.
-    pub fn from_text(text: &str) -> Self {
-        ferrite::ron::from_str(text).unwrap_or_default()
+    /// `text` as a session; `None` when it does not read as one.
+    pub fn from_text(text: &str) -> Option<Self> {
+        ferrite::ron::from_str(text).ok()
     }
 
     pub fn to_text(&self) -> String {
@@ -128,7 +128,7 @@ mod tests {
         let dir = scratch("roundtrip");
         Session::capture(&v).save(&dir).unwrap();
         assert!(dir.join(".ferrite-cache/editor/viewer.ron").exists());
-        let loaded = Session::load(&dir);
+        let loaded = Session::load(&dir).unwrap();
         assert_eq!(loaded, Session::capture(&v));
         let mut w = ViewerState::new(source());
         loaded.apply(&mut w);
@@ -154,19 +154,33 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_or_missing_file_gives_the_defaults() {
-        assert_eq!(Session::from_text("(seed: 12, tab: ["), Session::default());
-        assert_eq!(Session::load(&scratch("missing")), Session::default());
+    fn a_broken_or_missing_file_gives_none() {
+        assert_eq!(Session::from_text("(seed: 12, tab: ["), None);
+        assert_eq!(Session::from_text("(seed: \"12\")").unwrap().seed, "12");
+        assert_eq!(Session::load(&scratch("missing")), None);
         let dir = scratch("broken");
         std::fs::create_dir_all(dir.join(".ferrite-cache/editor")).unwrap();
         std::fs::write(Session::path(&dir), "not ron at all {").unwrap();
-        assert_eq!(Session::load(&dir), Session::default());
+        assert_eq!(Session::load(&dir), None);
         // A seed that is not a number keeps the viewer's.
         let mut v = ViewerState::new(source());
         v.seed = 7;
         Session { seed: "x".into(), ..Session::default() }.apply(&mut v);
         assert_eq!(v.seed, 7);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_a_session_file_the_first_viewer_opened_is_fitted() {
+        // As the editor starts: load, apply only what was read, open.
+        let dir = scratch("first-start");
+        let mut v = ViewerState::new(source());
+        if let Some(session) = Session::load(&dir) {
+            session.apply(&mut v);
+        }
+        v.open("Boxes");
+        // A 1 m cube: 3.2 times its radius, not the start's 10 m.
+        assert!((v.orbit.distance - 3.2 * 3f32.sqrt() * 0.5).abs() < 1e-4, "{:?}", v.orbit);
     }
 
     #[test]

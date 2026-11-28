@@ -205,6 +205,8 @@ kept per machine in `<project>/.ferrite-cache/editor/viewer.ron`, which
 git ignores: a seed step or a camera drag never rewrites the project file.
 Both are read when the editor starts; nothing is built until the viewer is
 opened or a tool asks, and the first build keeps the restored camera.
+Without the machine's file (a fresh checkout, a deleted cache) the first
+build fits the camera.
 
 ## The seed check
 
@@ -213,7 +215,7 @@ in slices of 4 ms per frame, also while another workspace is shown. A seed
 fails when one of its problems is an Error. The check counts per problem
 code the seeds that had it (and keeps the first 20), keeps the first 200
 failing seeds with their first error, counts tag values and keeps min,
-sum and max of every number. It stops when it is done, when it is stopped,
+mean and max of every number over the seeds that reported it. It stops when it is done, when it is stopped,
 when the scripts are reloaded, and at the first seed whose check panicked
 (code `panic`: the code is broken, not the seed; that seed counts as
 failed).
@@ -227,7 +229,11 @@ none only reads. They are applied in this order:
 1. `viewer`: open it. Left out with none open: the only registered viewer;
    with none or several, an error that lists them.
 2. `set` (property name to value: number, true or false, or text; an
-   action is pressed with `true`), then `seed` (decimal or `0x` text, or a
+   action is pressed with `true`). The values are set in the order the
+   viewer lists its rows (a JSON object has no order), and each is
+   checked against the rows as they are after the one before: a preset and
+   one of its archetypes, or "size by seed" off and a width, go in one
+   request. Then `seed` (decimal or `0x` text, or a
    whole number up to 2^53), then `step` (`next`, `previous`, `random`).
 3. The output is built if anything changed.
 4. `layers` (layer name to shown) and `view` (`"3d"` or a page's name),

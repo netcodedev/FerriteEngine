@@ -484,7 +484,9 @@ pub fn catalog() -> Vec<Tool> {
              editor_agent_control on first: a request that opens a viewer or changes what is shown \
              switches the workspace the user is looking at. Applied in this order: viewer (open it; \
              left out: the one open, or the only one there is), set (property name -> value: number, \
-             true/false or text; an action is pressed with true), seed (decimal or 0x text, or a whole \
+             true/false or text; an action is pressed with true; applied in the order the viewer \
+             lists its rows, not the request's, and checked against the rows as they are after the \
+             one before, so a preset and its archetype can be set together), seed (decimal or 0x text, or a whole \
              number up to 2^53), step (next, previous, random); then the output is built and layers \
              (layer name -> shown) and view (\"3d\" or a page's name) are checked against it; then fit, \
              then camera (it wins over the fit), then check. The camera orbits its target: the eye is \
