@@ -34,6 +34,9 @@ pub fn request(viewer: &mut ViewerState, request: ViewerRequest) -> Result<Reply
     // A reload installed this frame, before the viewer's tick saw it: build
     // from the new code, not answer with the old.
     viewer.follow_reload();
+    // And an asset changed this frame: answer with the materials as they
+    // are now.
+    viewer.follow_assets();
     let show = request.show.unwrap_or(
         request.viewer.is_some()
             || request.set.is_some()
@@ -281,6 +284,23 @@ pub fn level_name(level: ProblemLevel) -> &'static str {
     }
 }
 
+/// The distinct material paths the output's parts name, in path order:
+/// how many parts name each, and `error` (why its parts are drawn in their
+/// colour) for one that is not used.
+fn materials_json(viewer: &ViewerState) -> Vec<Value> {
+    let Some(output) = viewer.output.as_deref() else {
+        return Vec::new();
+    };
+    super::materials::counts(output)
+        .into_iter()
+        .map(|(path, parts)| match viewer.materials.get(path) {
+            Some(Err(why)) => json!({ "path": path, "parts": parts, "error": why }),
+            Some(Ok(_)) => json!({ "path": path, "parts": parts }),
+            None => json!({ "path": path, "parts": parts, "error": "not resolved yet" }),
+        })
+        .collect()
+}
+
 /// What the viewer shows now.
 pub fn answer(viewer: &ViewerState, texts: bool) -> Value {
     let properties: Vec<Value> = viewer
@@ -340,6 +360,7 @@ pub fn answer(viewer: &ViewerState, texts: bool) -> Value {
             .collect()
     });
     let o = viewer.orbit;
+    let materials = materials_json(viewer);
     let mut answer = json!({
         "viewer": viewer.name,
         "viewers": viewer.names(),
@@ -352,6 +373,7 @@ pub fn answer(viewer: &ViewerState, texts: bool) -> Value {
         "bounds": viewer.bounds(),
         "stats": stats,
         "problems": problems,
+        "materials": materials,
         "build_ms": viewer.build_ms,
         "triangles": viewer.triangles,
         "model_ms": viewer.model_ms,
@@ -623,7 +645,7 @@ mod tests {
         fn generation() -> u64 {
             0
         }
-        Source { find, names, generation }
+        Source { find, names, generation, material: super::super::tests::material, assets: super::super::tests::assets }
     }
 
     #[test]
@@ -681,5 +703,23 @@ mod tests {
         let error = request(&mut v, parse(r#"{"seed":5,"view":"Nowhere"}"#)).err().unwrap();
         assert!(error.contains("before it"), "{error}");
         assert_eq!(v.seed, 5);
+    }
+
+    #[test]
+    fn the_answer_lists_the_material_paths_with_their_parts() {
+        use super::super::tests::{BODY_MATERIAL, BRICK};
+        let mut v = opened();
+        assert_eq!(answer(&v, false)["materials"], json!([]));
+        BODY_MATERIAL.with(|m| *m.borrow_mut() = Some(BRICK.into()));
+        let reply = request(&mut v, parse(r#"{"step":"next"}"#)).unwrap();
+        assert_eq!(reply.answer["materials"], json!([{ "path": BRICK, "parts": 1 }]));
+        BODY_MATERIAL.with(|m| *m.borrow_mut() = Some("assets/x.material.ron".into()));
+        let reply = request(&mut v, parse(r#"{"step":"next"}"#)).unwrap();
+        assert_eq!(
+            reply.answer["materials"],
+            json!([{ "path": "assets/x.material.ron", "parts": 1, "error": "no asset of the project has this file" }])
+        );
+        assert_eq!(reply.answer["problems"][0]["code"], json!("material"));
+        assert_eq!(reply.answer["problems"][0]["level"], json!("warning"));
     }
 }

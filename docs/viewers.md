@@ -95,7 +95,7 @@ bound every loop.
 | Field | What the editor does with it |
 |---|---|
 | `layers` | The switches of the Layers section, in order (for a house: from the roof down). `shown` is the start; the user's switch is kept by layer name, per viewer, across seeds and builds. |
-| `parts` | Triangle meshes, each in a layer (a layer name not listed is always drawn). Counter-clockwise seen from where they face, drawn single-sided. `opacity` 255 is opaque; less is see-through and drawn after every opaque part, grouped by value (use few values). Names are unique; keep to tens of parts, one part is one draw. |
+| `parts` | Triangle meshes, each in a layer (a layer name not listed is always drawn). Counter-clockwise seen from where they face, drawn single-sided. `opacity` 255 is opaque; less is see-through and drawn after every opaque part, grouped by value (use few values). Names are unique; keep to tens of parts, one part is one draw. `colour` is the part's plain colour; `material` may name a material asset instead (see below). |
 | `lines` | Line sets in a layer and a colour, optionally drawn over the meshes (`on_top`). |
 | `pages` | 2D drawings, one tab each (see below). A page may not be called "3d" in any case. |
 | `stats` | Rows of the Numbers section; a stat with a `number` is kept as min, mean and max by the sweep. |
@@ -124,6 +124,32 @@ position that is not finite, or a name another part has is left out with
 an Error of code `mesh`; a page named "3d" is left out with an Error of
 code `page`. Problems that pointed at a page left out lose their page.
 Missing normals and texture coordinates are allowed.
+
+**Materials.** A part's `material` names a material asset by its source
+path, relative to the project, as the asset browser shows it:
+`Some("assets/materials/brick_red.material.ron".into())`. The part is then
+drawn with that material (its graph, parameters and textures, built by the
+same loader that draws every model's material slots); `None` draws it in
+`colour`. Texture coordinates are taken as they are: write them in metres
+(derived from the positions, e.g. along a wall and up), and a material's
+textures repeat as its own `uv_scale` says (1: once per metre). `opacity`
+applies to a part with a material as to one without (glass).
+
+Every distinct path is resolved once per build, with the output's check:
+a path that is no asset of the project, an asset that is not a material
+(a material graph, a texture), or a material file that cannot be read
+leaves its parts in their `colour` and adds a Warning of code `material`
+naming the path, how many parts it concerns and why. Warnings do not fail
+the seed check, and the check (which runs the viewer's `check`, not its
+`build`) does not resolve materials at all.
+
+The materials follow the asset database's change counter
+(`material::asset::generation`): when a material is saved in the material
+editor, changed on disk, made or removed, the paths are resolved again,
+the `material` warnings replaced and the materials put on the model
+again, without building the output again or stepping the seed. Parts that
+name other materials (another seed, another setting) come with a new
+build, as everything else does.
 
 ## Reloading
 
@@ -256,10 +282,13 @@ never switched and the answer carries a `note`.
 
 The answer holds `viewer`, `viewers`, `seed` (as text: a `u64` does not
 fit a JSON number), `properties`, `view` (the tab drawn), `pages`,
-`layers`, `camera`, `bounds`, `stats`, `problems`, `build_ms`,
+`layers`, `camera`, `bounds`, `stats`, `problems`, `materials`, `build_ms`,
 `triangles`, `model_ms`, `message`, `note`, and `check` once one was
 started. `model_ms` is `null` until the editor has made the model of the
 output, which happens in the next frame while the workspace is shown.
+`materials` lists each distinct material path the parts name, in path
+order, as `{"path", "parts"}` (how many parts name it), with `"error"` (why)
+for one that is not used and whose parts are drawn in their colour.
 
 Pictures come from `viewport_screenshot` (source `viewport`) after the
 answer: the whole view panel with its header, tabs and hint line. Switch

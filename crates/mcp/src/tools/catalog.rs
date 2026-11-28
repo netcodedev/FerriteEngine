@@ -500,7 +500,9 @@ pub fn catalog() -> Vec<Tool> {
              only for requests that name viewer or change what is shown; a request that only reads or \
              only concerns check does not). The answer: viewer, viewers, seed (text), properties, view, \
              pages, layers, camera, bounds, stats, problems (level, code, text, page and at, point), \
-             build_ms, triangles, model_ms (null until the editor has made the model, which happens \
+             materials (the distinct material asset paths the parts name: path, parts naming it, and \
+             error when it is not used and those parts are drawn in their colour; also a warning \
+             problem with code material), build_ms, triangles, model_ms (null until the editor has made the model, which happens \
              in the next frame while the workspace is shown), message, note, check. Take pictures with \
              viewport_screenshot (source viewport) after the answer: they show the whole view panel \
              with its header, tabs and hint line. The scene camera is never touched.",

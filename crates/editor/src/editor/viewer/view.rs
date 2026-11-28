@@ -11,12 +11,16 @@
 //! The model of the parts is made in `update` when the output's revision
 //! moved, never while drawing. It lives in a thread-local and is freed in
 //! `release` (registered with `material::on_release`) while the GL context
-//! is alive.
+//! is alive. Each part is drawn with the material asset its path resolved
+//! to (`materials`), else in its colour; when the materials were resolved
+//! again for the same output (an asset changed), `update` puts them on the
+//! model again without making it anew.
 
 use std::cell::RefCell;
 
 use cgmath::{InnerSpace, Matrix4, Point3, SquareMatrix, Vector3};
 use ferrite::core::{
+    material::asset as material_asset,
     model::{generated, Model},
     primitives::{Offset, Position, Size},
     renderer::{
@@ -35,7 +39,7 @@ use ferrite_ui::ui::{
 };
 use glfw::{Action, Glfw, Modifiers, MouseButton, WindowEvent};
 
-use super::{page, super::layout::Rect, Tab};
+use super::{materials, page, super::layout::Rect, Tab};
 use crate::editor::Shared;
 
 const HEADER_HEIGHT: f32 = 36.0;
@@ -101,8 +105,9 @@ pub struct ViewerView {
     /// The tab names the buttons were made for, and the one marked shown.
     tabs_for: (Vec<String>, Option<Tab>),
     fit: Button,
-    /// The revision the model was made for.
-    model_revision: Option<u64>,
+    /// The output's revision the model was made for, and the materials
+    /// revision its materials were put on for.
+    model_for: Option<(u64, u64)>,
     drag: Option<Dragging>,
     /// The page's background, also its clip rectangle.
     page_bg: Plane,
@@ -154,7 +159,7 @@ impl ViewerView {
             tabs: Vec::new(),
             tabs_for: (Vec::new(), None),
             fit,
-            model_revision: None,
+            model_for: None,
             drag: None,
             page_bg: PlaneBuilder::new().color(theme::BG_FIELD).build(),
             rects: Vec::new(),
@@ -203,18 +208,32 @@ impl ViewerView {
         self.tabs_for = (pages, Some(shown));
     }
 
-    /// Make the model of the output's parts when the output changed.
+    /// Make the model of the output's parts when the output changed; put
+    /// the materials on it again when only they were resolved again.
     fn update_model(&mut self) {
-        let (revision, output) = {
+        let (revision, materials_revision, output, resolved) = {
             let s = self.state.borrow();
-            (s.viewer.revision, s.viewer.output.clone())
+            let v = &s.viewer;
+            (v.revision, v.materials_revision, v.output.clone(), v.materials.clone())
         };
-        if self.model_revision == Some(revision) {
+        let wanted = (revision, materials_revision);
+        if self.model_for == Some(wanted) {
             return;
         }
-        self.model_revision = Some(revision);
+        let same_output = self.model_for.is_some_and(|(r, _)| r == revision);
+        self.model_for = Some(wanted);
+        if same_output {
+            if let Some(output) = output.as_deref() {
+                MODEL.with(|m| {
+                    if let Some((_, model)) = m.borrow_mut().as_mut() {
+                        paint(model, output, &resolved);
+                    }
+                });
+            }
+            return;
+        }
         let start = std::time::Instant::now();
-        let model = output.as_deref().and_then(make_model);
+        let model = output.as_deref().and_then(|output| make_model(output, &resolved));
         let ms = start.elapsed().as_secs_f32() * 1000.0;
         MODEL.with(|m| *m.borrow_mut() = model.map(|model| (revision, model)));
         self.state.borrow_mut().viewer.model_ms = Some(ms);
@@ -374,8 +393,8 @@ impl ViewerView {
     }
 }
 
-/// The model of `output`'s parts, each material coloured as its part.
-fn make_model(output: &ViewerOutput) -> Option<Model> {
+/// The model of `output`'s parts, each drawn as `paint` says.
+fn make_model(output: &ViewerOutput, resolved: &materials::Resolved) -> Option<Model> {
     let parts: Vec<(&str, &generated::MeshPart)> = output.parts.iter().map(|p| (p.name.as_str(), &p.mesh)).collect();
     if parts.iter().all(|(_, mesh)| mesh.is_empty()) {
         return None;
@@ -387,14 +406,31 @@ fn make_model(output: &ViewerOutput) -> Option<Model> {
             return None;
         }
     };
+    paint(&mut model, output, resolved);
+    Some(model)
+}
+
+/// Draw each part of `model` (its material is named as the part) with the
+/// material asset its path resolved to, built by the same loader as every
+/// model's material slots (`material_for_asset`: cached by the asset's
+/// revision, textures shared); the material's own UV scale sets how its
+/// textures repeat over the parts' metre UVs. A part without a material,
+/// or whose material did not resolve or cannot be built, gets its colour.
+/// The opacity of see-through parts is applied when they are drawn.
+fn paint(model: &mut Model, output: &ViewerOutput, resolved: &materials::Resolved) {
+    model.reset_materials();
+    let parts: std::collections::HashMap<&str, &ferrite::core::viewer::ViewerPart> =
+        output.parts.iter().map(|p| (p.name.as_str(), p)).collect();
     // Material 0 is the loader's default material; the parts' follow.
     for i in 1..model.materials().len() {
         let Some(name) = model.material_name_at(i) else { continue };
-        if let Some(part) = output.parts.iter().find(|p| p.name == name) {
-            model.set_material_color(i, material_colour(part.colour));
+        let Some(part) = parts.get(name.as_str()) else { continue };
+        let material = materials::asset_of(part, resolved).and_then(|id| material_asset::material_for_asset(id, None));
+        match material {
+            Some(material) => model.set_material(i, material),
+            None => model.set_material_color(i, material_colour(part.colour)),
         }
     }
-    Some(model)
 }
 
 fn colour3(c: [u8; 3]) -> Vector3<f32> {

@@ -13,6 +13,7 @@
 //! the entry up whenever it needs one (`Source`).
 
 pub mod bridge;
+pub mod materials;
 pub mod page;
 pub mod params;
 pub mod session;
@@ -26,8 +27,9 @@ use std::{
 };
 
 use ferrite::core::{
+    assets::AssetId,
     entity::component::{Property, PropertyValue},
-    script,
+    material, script,
     viewer::{ProblemLevel, ViewerEntry, ViewerOutput, ViewerPage, ViewerProblem, PANIC_CODE},
 };
 
@@ -169,21 +171,34 @@ pub enum SeedStep {
     To(u64),
 }
 
-/// How entries are found. The editor uses the script registry; tests give
-/// their own, so they do not install into the process-wide one. These are
-/// fn pointers, so a test's generation counter is a `thread_local` (tests
-/// run in parallel), not a shared static.
+/// How entries are found and the parts' materials resolved. The editor
+/// uses the script registry and the project's asset database; tests give
+/// their own, so they do not install into the process-wide ones. These are
+/// fn pointers, so a test's generation counters are `thread_local`s (tests
+/// run in parallel), not shared statics.
 #[derive(Clone, Copy)]
 pub struct Source {
     pub find: fn(&str) -> Option<ViewerEntry>,
     pub names: fn() -> Vec<String>,
     pub generation: fn() -> u64,
+    /// The material asset a part's material path stands for, or why it is
+    /// not used (`materials::resolve`).
+    pub material: fn(&str) -> Result<AssetId, String>,
+    /// Moves whenever an asset may have changed
+    /// (`material::asset::generation`): the materials are resolved again.
+    pub assets: fn() -> u64,
 }
 
 impl Source {
-    /// The viewers of the loaded scripts.
+    /// The viewers of the loaded scripts, the materials of the project.
     pub fn scripts() -> Self {
-        Self { find: script::viewer, names: script::viewer_names, generation: script::generation }
+        Self {
+            find: script::viewer,
+            names: script::viewer_names,
+            generation: script::generation,
+            material: materials::resolve,
+            assets: material::asset::generation,
+        }
     }
 }
 
@@ -315,6 +330,18 @@ pub struct ViewerState {
     pub model_ms: Option<f32>,
     /// "gone" or "settings reset", shown in the header.
     pub message: Option<ViewerMessage>,
+    /// The material asset each path the output's parts name stands for, or
+    /// why it is not used.
+    pub materials: materials::Resolved,
+    /// Goes up when `materials` was resolved again for the same output (an
+    /// asset changed): the view puts the materials on its model again,
+    /// without making the model anew.
+    pub materials_revision: u64,
+    /// The asset generation (`Source::assets`) `materials` was resolved at.
+    materials_at: u64,
+    /// Where the output's material problems begin: they come last, and are
+    /// replaced when the materials are resolved again.
+    material_problems_at: usize,
     /// The bounds the 3D camera was last fitted to.
     fitted: Option<[[f32; 3]; 2]>,
     source: Source,
@@ -356,6 +383,10 @@ impl ViewerState {
             triangles: 0,
             model_ms: None,
             message: None,
+            materials: materials::Resolved::new(),
+            materials_revision: 0,
+            materials_at: (source.assets)(),
+            material_problems_at: 0,
             fitted: None,
             source,
             seen_generation: (source.generation)(),
@@ -658,6 +689,7 @@ impl ViewerState {
     /// status `viewer.rebuilt`).
     pub fn tick(&mut self, shown: bool, budget: Duration) -> bool {
         self.follow_reload();
+        self.follow_assets();
         let mut rebuilt = false;
         if self.dirty && shown && !self.name.is_empty() {
             let reloaded = self.reloaded;
@@ -681,6 +713,40 @@ impl ViewerState {
                 self.reloaded = true;
             }
         }
+    }
+
+    /// If an asset changed since the parts' materials were resolved (a
+    /// material saved in the material editor or changed on disk, one made
+    /// or removed): resolve them again, replacing the output's material
+    /// problems, and move `materials_revision` so the view puts them on its
+    /// model again. The output itself stays: no seed step, no script run.
+    /// `tick` and the MCP handler call it.
+    pub fn follow_assets(&mut self) {
+        let generation = (self.source.assets)();
+        if generation == self.materials_at {
+            return;
+        }
+        self.materials_at = generation;
+        let Some(mut output) = self.output.take() else {
+            return;
+        };
+        if output.parts.iter().any(|p| p.material.is_some()) {
+            let out = Rc::make_mut(&mut output);
+            out.problems.truncate(self.material_problems_at);
+            self.resolve_materials(out);
+            self.materials_revision += 1;
+        }
+        self.output = Some(output);
+    }
+
+    /// Resolve the paths `output`'s parts name and add a Warning (code
+    /// "material") for each that is not used.
+    fn resolve_materials(&mut self, output: &mut ViewerOutput) {
+        self.materials_at = (self.source.assets)();
+        self.materials = materials::resolve_all(output, self.source.material);
+        self.material_problems_at = output.problems.len();
+        let problems = materials::problems(output, &self.materials);
+        output.problems.extend(problems);
     }
 
     /// Check seeds of the running check until `budget` is used.
@@ -744,7 +810,8 @@ impl ViewerState {
                 point: None,
             });
         }
-        let output = checked(output);
+        let mut output = checked(output);
+        self.resolve_materials(&mut output);
         self.triangles = output.parts.iter().map(|p| p.mesh.triangles.len()).sum();
         self.output = Some(Rc::new(output));
         // Fit when nothing was fitted yet for this viewer, or the size
@@ -889,6 +956,35 @@ pub(crate) mod tests {
         pub static GENERATION: Cell<u64> = const { Cell::new(0) };
         /// Whether the test source offers its viewers (false: "gone").
         pub static OFFERED: Cell<bool> = const { Cell::new(true) };
+        /// The test source's asset generation.
+        pub static ASSETS: Cell<u64> = const { Cell::new(0) };
+        /// The material the Boxes' body names (none by default).
+        pub static BODY_MATERIAL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+        /// Whether the test source's brick material cannot be read.
+        pub static BRICK_BROKEN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The test source's one material asset.
+    pub const BRICK: &str = "assets/materials/brick.material.ron";
+
+    pub fn brick_id() -> AssetId {
+        thread_local! {
+            static ID: AssetId = AssetId::new();
+        }
+        ID.with(|id| *id)
+    }
+
+    /// `BRICK` is a material asset (unless `BRICK_BROKEN`); nothing else is.
+    pub fn material(path: &str) -> Result<AssetId, String> {
+        match path {
+            BRICK if BRICK_BROKEN.with(Cell::get) => Err("it cannot be read".into()),
+            BRICK => Ok(brick_id()),
+            _ => Err("no asset of the project has this file".into()),
+        }
+    }
+
+    pub fn assets() -> u64 {
+        ASSETS.with(Cell::get)
     }
 
     #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -943,7 +1039,10 @@ pub(crate) mod tests {
                     ViewerLayer { name: "Body".into(), shown: true },
                     ViewerLayer { name: "Hidden".into(), shown: false },
                 ],
-                parts: vec![cube("body", "Body", size, 255), cube("pane", "Glass", size * 0.5, 100)],
+                parts: vec![
+                    ViewerPart { material: BODY_MATERIAL.with(|m| m.borrow().clone()), ..cube("body", "Body", size, 255) },
+                    cube("pane", "Glass", size * 0.5, 100),
+                ],
                 pages: if s.pages {
                     vec![ViewerPage { name: "Plan".into(), max: [1.0, 1.0], ..Default::default() }]
                 } else {
@@ -1008,7 +1107,7 @@ pub(crate) mod tests {
     }
 
     pub fn source() -> Source {
-        Source { find, names, generation }
+        Source { find, names, generation, material, assets }
     }
 
     fn only_boxes() -> Vec<String> {
@@ -1017,7 +1116,7 @@ pub(crate) mod tests {
 
     /// A source offering Boxes alone.
     pub fn one_source() -> Source {
-        Source { find, names: only_boxes, generation }
+        Source { find, names: only_boxes, generation, material, assets }
     }
 
     fn reload() {
@@ -1187,7 +1286,7 @@ pub(crate) mod tests {
                 ViewerOutput { parts: vec![cube("fine", "", 1.0, 255), broken], ..Default::default() }
             }
         }
-        let mut v = ViewerState::new(Source { find: bad, names: only_boxes, generation });
+        let mut v = ViewerState::new(Source { find: bad, names: only_boxes, generation, material, assets });
         v.open("Bad");
         assert_eq!(v.triangles, 4);
         assert_eq!(v.output.as_ref().unwrap().problems[0].code, "mesh");
@@ -1497,7 +1596,7 @@ pub(crate) mod tests {
                 ViewerOutput { parts: vec![cube("fine", "", 1.0, 255)], ..Default::default() }
             }
         }
-        let mut v = ViewerState::new(Source { find, names: only_boxes, generation });
+        let mut v = ViewerState::new(Source { find, names: only_boxes, generation, material, assets });
         v.open("NoRows");
         assert!(v.properties().is_empty());
         assert!(!v.set_property("x", PropertyValue::Bool(true)));
@@ -1506,5 +1605,78 @@ pub(crate) mod tests {
         assert_eq!(problems[0].code, PANIC_CODE);
         assert!(problems[0].text.contains("rows out of range"), "{}", problems[0].text);
         assert_eq!(v.output.as_ref().unwrap().parts.len(), 1);
+    }
+
+    fn with_body_material(path: Option<&str>) {
+        BODY_MATERIAL.with(|m| *m.borrow_mut() = path.map(String::from));
+    }
+
+    fn material_problems(v: &ViewerState) -> Vec<ViewerProblem> {
+        v.output.as_ref().unwrap().problems.iter().filter(|p| p.code == materials::MATERIAL_CODE).cloned().collect()
+    }
+
+    #[test]
+    fn a_build_resolves_the_parts_materials_and_warns_about_bad_paths() {
+        // No material: nothing resolved, no problem.
+        with_body_material(None);
+        let mut v = ViewerState::new(source());
+        v.open("Boxes");
+        assert!(v.materials.is_empty());
+        assert!(material_problems(&v).is_empty());
+
+        with_body_material(Some(BRICK));
+        v.build_now();
+        assert_eq!(v.materials.get(BRICK), Some(&Ok(brick_id())));
+        let output = v.output.clone().unwrap();
+        assert_eq!(materials::asset_of(&output.parts[0], &v.materials), Some(brick_id()));
+        assert!(material_problems(&v).is_empty());
+
+        // A path that is no material asset: the colour, and a Warning.
+        with_body_material(Some("assets/materials/missing.material.ron"));
+        v.build_now();
+        let output = v.output.clone().unwrap();
+        assert_eq!(materials::asset_of(&output.parts[0], &v.materials), None);
+        let problems = material_problems(&v);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].level, ProblemLevel::Warning);
+        assert!(problems[0].text.contains("'assets/materials/missing.material.ron'"), "{}", problems[0].text);
+        with_body_material(None);
+    }
+
+    #[test]
+    fn an_asset_change_resolves_the_materials_again_without_a_build() {
+        with_body_material(Some(BRICK));
+        let mut v = ViewerState::new(source());
+        v.open("Boxes");
+        let (revision, materials_revision) = (v.revision, v.materials_revision);
+        // Nothing changed: nothing happens.
+        v.tick(true, Duration::ZERO);
+        assert_eq!((v.revision, v.materials_revision), (revision, materials_revision));
+
+        // The material breaks on disk: a Warning, the same output.
+        BRICK_BROKEN.with(|b| b.set(true));
+        ASSETS.with(|a| a.set(a.get() + 1));
+        v.tick(true, Duration::ZERO);
+        assert_eq!(v.revision, revision);
+        assert_eq!(v.materials_revision, materials_revision + 1);
+        assert!(v.materials[BRICK].is_err());
+        assert_eq!(material_problems(&v).len(), 1);
+
+        // Mended: the Warning goes, and only the material problems were
+        // replaced (the others stay where they were).
+        BRICK_BROKEN.with(|b| b.set(false));
+        ASSETS.with(|a| a.set(a.get() + 1));
+        v.follow_assets();
+        assert_eq!(v.materials_revision, materials_revision + 2);
+        assert_eq!(v.materials[BRICK], Ok(brick_id()));
+        assert!(v.output.as_ref().unwrap().problems.is_empty());
+
+        // An output naming no material is left alone.
+        with_body_material(None);
+        v.build_now();
+        let materials_revision = v.materials_revision;
+        ASSETS.with(|a| a.set(a.get() + 1));
+        v.follow_assets();
+        assert_eq!(v.materials_revision, materials_revision);
     }
 }

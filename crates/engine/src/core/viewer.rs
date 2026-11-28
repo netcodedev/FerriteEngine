@@ -107,8 +107,10 @@ pub struct ViewerPart {
     pub opacity: u8,
     /// A material asset to draw it with: its source path, project relative
     /// (`assets/materials/brick.material.ron`). `None`, or a path that is
-    /// not a material asset: `colour` alone. The mesh's UVs are in metres,
-    /// so a material's texture repeats as its own UV scale says.
+    /// not a material asset (or cannot be read): `colour` alone, and the
+    /// editor adds a Warning with code "material". The mesh's UVs are in
+    /// metres, so a material's texture repeats as its own UV scale says.
+    /// The editor draws a material saved again at once (docs/viewers.md).
     pub material: Option<String>,
 }
 
