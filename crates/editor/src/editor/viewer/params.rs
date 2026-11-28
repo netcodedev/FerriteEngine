@@ -44,6 +44,9 @@ use super::{
 const DEFAULT_CHECK_COUNT: i64 = 500;
 /// The height of a row of text in the lists.
 const LINE_HEIGHT: f32 = 20.0;
+/// The name column of the Numbers and range rows: stat names are longer
+/// than the parameters'.
+const NUMBER_COLUMN: f32 = 140.0;
 
 /// One parameter's widget source and the value last written to it.
 enum Field {
@@ -348,7 +351,7 @@ impl ViewerParams {
             for (name, [min, sum, max]) in &check.numbers {
                 let mean = sum / f64::from(check.done.max(1));
                 let value = Label::new(format!("{} / {} / {}", number(*min), number(mean), number(*max)), theme::FONT_SIZE_SMALL);
-                section.add_child(Box::new(FieldRow::new(name, vec![Box::new(value)])));
+                section.add_child(Box::new(FieldRow::with_label_width(name, NUMBER_COLUMN, vec![Box::new(value)])));
             }
         }
         section
@@ -366,8 +369,8 @@ impl ViewerParams {
         for name in names {
             let source = DataSource::new(String::new());
             let mut label = Label::bound(source.clone(), theme::FONT_SIZE_SMALL + 0.5);
-            label.set_max_width(Some((width - LABEL_COLUMN - 16.0).max(40.0)));
-            section.add_child(Box::new(FieldRow::new(name, vec![Box::new(label)])));
+            label.set_max_width(Some((width - NUMBER_COLUMN - 16.0).max(40.0)));
+            section.add_child(Box::new(FieldRow::with_label_width(name, NUMBER_COLUMN, vec![Box::new(label)])));
             self.numbers.push(source);
         }
         section
