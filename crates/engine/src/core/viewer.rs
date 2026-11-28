@@ -318,13 +318,21 @@ impl ViewerEntry {
         (self.accepts)(settings)
     }
 
+    /// Its rows for `settings`; none when the script panicked (the editor
+    /// asks for them every frame, so a panic must not reach it).
     pub fn properties(&self, settings: &str) -> Vec<Property> {
-        (self.properties)(settings)
+        self.try_properties(settings).unwrap_or_default()
     }
 
-    /// The settings with the row `name` set; `None` if the viewer refused.
+    /// Its rows for `settings`, or the panic's message and source line.
+    pub fn try_properties(&self, settings: &str) -> Result<Vec<Property>, String> {
+        diagnostics::quiet_panics(|| (self.properties)(settings))
+    }
+
+    /// The settings with the row `name` set; `None` if the viewer refused
+    /// or panicked.
     pub fn set_property(&self, settings: &str, name: &str, value: PropertyValue) -> Option<String> {
-        (self.set_property)(settings, name, value)
+        diagnostics::quiet_panics(|| (self.set_property)(settings, name, value)).ok().flatten()
     }
 
     /// A panic in the script comes back as an output with one Error
@@ -376,6 +384,9 @@ mod tests {
         type Settings = BoxSettings;
 
         fn properties(settings: &BoxSettings) -> Vec<Property> {
+            if settings.label == "broken" {
+                panic!("no rows for a broken box");
+            }
             vec![
                 Property::ranged("size", settings.size, 0.0, 10.0),
                 Property::text("label", settings.label.clone()),
@@ -386,6 +397,7 @@ mod tests {
         fn set_property(settings: &mut BoxSettings, name: &str, value: PropertyValue) -> bool {
             match (name, value) {
                 ("size", PropertyValue::Float(v)) if (0.0..=10.0).contains(&v) => settings.size = v,
+                ("label", PropertyValue::Text(v)) if v == "panic" => panic!("label refused loudly"),
                 ("label", PropertyValue::Text(v)) => settings.label = v,
                 ("explode", PropertyValue::Bool(v)) => settings.explode = v,
                 _ => return false,
@@ -483,6 +495,17 @@ mod tests {
         assert_eq!(check.problems, [(ProblemLevel::Error, "panic".to_string())]);
         assert_eq!(check.first_error.as_deref(), Some(problem.text.as_str()));
         assert!(check.failed());
+    }
+
+    #[test]
+    fn panicking_rows_and_setters_are_caught() {
+        let entry = ViewerEntry::of::<BoxViewer>();
+        let broken = entry.set_property("", "label", PropertyValue::Text("broken".into())).unwrap();
+        assert!(entry.properties(&broken).is_empty());
+        let error = entry.try_properties(&broken).err().unwrap();
+        assert!(error.contains("no rows for a broken box"), "{error}");
+        assert!(entry.try_properties("").is_ok());
+        assert_eq!(entry.set_property("", "label", PropertyValue::Text("panic".into())), None);
     }
 
     #[test]
