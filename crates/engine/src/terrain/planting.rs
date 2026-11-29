@@ -5,9 +5,16 @@
 //! The terrain asks for the placements of a chunk and output (`take`) and
 //! picks them up a frame or more later (`take`); the instances and their
 //! colliders are made on the main thread from them, as before.
+//!
+//! Where a GPU can (`generate::available`: not on a dedicated server, which
+//! has none and works everything out on the CPU), a worker bakes the
+//! ground the graph reads instead and the GPU lays the points
+//! (`graph::gpu`, `generate`): for dense outputs (grass) the ground is
+//! asked far less often. Sparse ones (a few trees on a chunk) stay on the
+//! CPU, which is quicker for them (`GpuPlan::worth_it`).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         mpsc::{self, Receiver, Sender},
         Arc, Mutex,
@@ -17,7 +24,12 @@ use std::{
 use super::{
     scatter::{
         detail::{cell_rect, CellKey},
-        graph::{evaluate, NodeId, Placement, Rect, ScatterGraph},
+        generate::{self, Generation},
+        graph::{
+            evaluate,
+            gpu::{GpuPlan, GroundBake},
+            NodeId, Placement, Rect, ScatterGraph,
+        },
         ScatterSpec,
     },
     source::ChunkCoord,
@@ -26,6 +38,9 @@ use super::{
 
 /// Worker threads (the chunk loaders have their own).
 const WORKERS: usize = 2;
+
+/// Plans handed to the GPU per frame at most.
+const GPU_STARTS_PER_FRAME: usize = 4;
 
 type Points = Vec<Placement>;
 /// What, for which output (salt) of which graph (its fingerprint).
@@ -46,12 +61,21 @@ struct Job {
     output: NodeId,
     salt: u64,
     graph_key: u64,
+    /// Lay the points on the GPU if it saves work (see the module).
+    gpu: bool,
+}
+
+/// What a worker made of a job.
+enum Outcome {
+    Points(Points),
+    /// For the GPU to lay the points.
+    Baked(Box<(GpuPlan, GroundBake)>),
 }
 
 struct Done {
     generation: u64,
     key: Key,
-    points: Points,
+    outcome: Outcome,
 }
 
 pub(super) struct Planting {
@@ -60,6 +84,10 @@ pub(super) struct Planting {
     /// Asked for and not picked up yet.
     pending: HashSet<Key>,
     ready: HashMap<Key, Points>,
+    /// Baked, waiting for the GPU.
+    baked: VecDeque<(Key, Box<(GpuPlan, GroundBake)>)>,
+    /// On the GPU.
+    generating: Vec<(Key, Generation)>,
     /// Results of an older world are dropped.
     generation: u64,
 }
@@ -87,13 +115,21 @@ impl Planting {
                 let Ok(job) = job else {
                     return;
                 };
-                let points = job.spot.placements(&*job.source, &job.graph, job.output);
-                if done_tx.send(Done { generation: job.generation, key: (job.spot, job.salt, job.graph_key), points }).is_err() {
+                let outcome = job.spot.work(&*job.source, &job.graph, job.output, job.gpu);
+                if done_tx.send(Done { generation: job.generation, key: (job.spot, job.salt, job.graph_key), outcome }).is_err() {
                     return;
                 }
             });
         }
-        Planting { jobs, done, pending: HashSet::new(), ready: HashMap::new(), generation: 0 }
+        Planting {
+            jobs,
+            done,
+            pending: HashSet::new(),
+            ready: HashMap::new(),
+            baked: VecDeque::new(),
+            generating: Vec::new(),
+            generation: 0,
+        }
     }
 
     /// Forget everything asked for so far (the world changed).
@@ -101,15 +137,60 @@ impl Planting {
         self.generation += 1;
         self.pending.clear();
         self.ready.clear();
+        self.baked.clear();
+        self.generating.clear();
     }
 
-    /// Collect what the workers finished.
+    /// Collect what the workers and the GPU finished; hand baked ground
+    /// to the GPU.
     pub(super) fn receive(&mut self) {
         while let Ok(done) = self.done.try_recv() {
-            if done.generation == self.generation && self.pending.remove(&done.key) {
-                self.ready.insert(done.key, done.points);
+            if done.generation != self.generation || !self.pending.contains(&done.key) {
+                continue;
+            }
+            match done.outcome {
+                Outcome::Points(points) => {
+                    self.pending.remove(&done.key);
+                    self.ready.insert(done.key, points);
+                }
+                Outcome::Baked(baked) => self.baked.push_back((done.key, baked)),
             }
         }
+        let mut finished = Vec::new();
+        self.generating.retain_mut(|(key, generation)| match generation.poll() {
+            Some(points) => {
+                finished.push((*key, points));
+                false
+            }
+            None => true,
+        });
+        for (key, points) in finished {
+            self.finish(key, points);
+        }
+        for _ in 0..GPU_STARTS_PER_FRAME {
+            let Some((key, baked)) = self.baked.pop_front() else {
+                break;
+            };
+            let (plan, bake) = &*baked;
+            match generate::start(plan, bake) {
+                Some(generation) => self.generating.push((key, generation)),
+                // The GPU cannot after all: the same steps here.
+                None => self.finish(key, plan.run_on_cpu(bake)),
+            }
+        }
+    }
+
+    /// Points laid for `key`: ready (a chunk's within its heights).
+    fn finish(&mut self, key: Key, mut points: Points) {
+        if !self.pending.remove(&key) {
+            return;
+        }
+        if let Spot::Chunk(coord) = key.0 {
+            let floor = coord.floor();
+            let ceiling = floor + CHUNK_SIZE_FLOAT;
+            points.retain(|p| p.position[1] >= floor && p.position[1] < ceiling);
+        }
+        self.ready.insert(key, points);
     }
 
     /// The placements of `spec` on `coord`, once worked out; asked for
@@ -153,6 +234,7 @@ impl Planting {
                 output: spec.output,
                 salt: spec.salt,
                 graph_key: spec.graph_key,
+                gpu: generate::available(),
             };
             if self.jobs.send(job).is_err() {
                 // No worker (it cannot start): work it out here.
@@ -182,6 +264,28 @@ impl Planting {
 }
 
 impl Spot {
+    /// The rectangle a graph is worked out on.
+    fn rect(&self) -> Rect {
+        match *self {
+            Spot::Chunk(coord) => Rect::column(coord.x, coord.z),
+            Spot::Cell(cell) => cell_rect(cell),
+        }
+    }
+
+    /// The points, or with `gpu` (where it saves work) the ground baked
+    /// for the GPU to lay them.
+    fn work(&self, source: &dyn TerrainSource, graph: &ScatterGraph, output: NodeId, gpu: bool) -> Outcome {
+        if gpu {
+            if let Ok(plan) = GpuPlan::compile(graph, output, self.rect()) {
+                if plan.worth_it() {
+                    let bake = plan.bake(source);
+                    return Outcome::Baked(Box::new((plan, bake)));
+                }
+            }
+        }
+        Outcome::Points(self.placements(source, graph, output))
+    }
+
     fn placements(&self, source: &dyn TerrainSource, graph: &ScatterGraph, output: NodeId) -> Vec<Placement> {
         match *self {
             Spot::Chunk(coord) => placements_at(source, coord, graph, output),

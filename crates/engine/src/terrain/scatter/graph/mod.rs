@@ -26,6 +26,7 @@ use crate::core::{
 
 mod edit;
 mod eval;
+pub mod gpu;
 #[cfg(test)]
 mod tests;
 
@@ -139,9 +140,17 @@ pub struct SpawnMesh {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
     pub range: SpawnRange,
-    /// Whether the models get colliders (landscape range only).
+    /// Superseded by `interactive` (it never gave colliders of its own);
+    /// read from older files and kept.
     #[serde(default)]
     pub collision: bool,
+    /// Whether the models are part of the game: they get colliders near
+    /// the camera, can be felled or taken, and a dedicated server works
+    /// them out (on the CPU). Without, they are looks only: no colliders,
+    /// worked out on the GPU where there is one. Unset: landscape outputs
+    /// are, detail outputs are not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<bool>,
     #[serde(default = "yes")]
     pub shadows: Param<bool>,
     /// How much the models sway in the wind, 0..1.
@@ -167,6 +176,13 @@ pub struct SpawnMesh {
     /// settings lower a fixed value further (`scatter.detail_density`).
     #[serde(default = "full", skip_serializing_if = "is_full")]
     pub density: Param<f32>,
+}
+
+impl SpawnMesh {
+    /// See `interactive`.
+    pub fn is_interactive(&self) -> bool {
+        self.interactive.unwrap_or(self.range.is_landscape())
+    }
 }
 
 /// How a detail output's models fade away towards the end of their range.
@@ -580,6 +596,7 @@ impl ScatterGraph {
                 model: String::new(),
                 range: SpawnRange::Landscape,
                 collision: true,
+                interactive: None,
                 shadows: yes(),
                 wind: Param::Fixed(0.0),
                 tint: 0.0,

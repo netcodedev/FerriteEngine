@@ -974,6 +974,10 @@ impl Device for VkDevice {
         self.with(|s| s.take_pixels(id))
     }
 
+    fn read_buffer_later(&self, buffer: RawId, offset: usize, size: usize) -> u64 {
+        self.with(|s| s.read_buffer_later(buffer, offset, size))
+    }
+
     fn window_samples(&self) -> u32 {
         self.with(|s| s.gpu.window_samples)
     }

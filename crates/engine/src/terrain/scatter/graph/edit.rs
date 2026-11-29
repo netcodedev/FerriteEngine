@@ -222,6 +222,7 @@ impl NodeKind {
                 model: String::new(),
                 range: SpawnRange::Landscape,
                 collision: false,
+                interactive: None,
                 shadows: Param::Fixed(true),
                 wind: Param::Fixed(0.0),
                 tint: 0.0,
@@ -350,7 +351,7 @@ impl NodeKind {
                     ));
                     properties.extend(float_param("density", &spawn.density, 0.0, 1.0));
                 }
-                properties.push(Property::bool("collision", spawn.collision));
+                properties.push(Property::bool("interactive", spawn.is_interactive()));
                 properties.extend(param_properties("shadows", &spawn.shadows, |n, v| Property::bool(n, v)));
                 properties.extend(float_param("wind", &spawn.wind, 0.0, 1.0));
                 properties.extend([
@@ -469,8 +470,8 @@ impl NodeKind {
                     SpawnRange::Detail { distance } => set_float_param("distance", distance, name, value, 1.0).unwrap_or(false),
                     SpawnRange::Landscape => false,
                 },
-                ("collision", PropertyValue::Bool(v)) => {
-                    spawn.collision = *v;
+                ("interactive", PropertyValue::Bool(v)) => {
+                    spawn.interactive = Some(*v);
                     true
                 }
                 ("tint", _) => set(&mut spawn.tint),

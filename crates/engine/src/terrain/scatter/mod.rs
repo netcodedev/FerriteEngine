@@ -33,6 +33,7 @@ mod layer;
 mod model;
 pub mod packed;
 mod cull;
+pub mod generate;
 mod pool;
 #[cfg(test)]
 mod tests;
@@ -268,6 +269,7 @@ impl Scatter {
                     graph_key: planted.key,
                     salt: layer.output_salt(output.node),
                     range,
+                    interactive: spawn.is_interactive(),
                     shadows: spawn.shadows.high(),
                     wind: spawn.wind.high().clamp(0.0, 1.0),
                     normals_up: spawn.normals_up.clamp(0.0, 1.0),

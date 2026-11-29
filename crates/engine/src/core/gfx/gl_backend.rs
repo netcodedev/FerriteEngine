@@ -46,6 +46,9 @@ pub(super) struct GlDevice {
     /// The program of the current pipeline (`dispatch` binds its own and
     /// puts this one back).
     current_program: Cell<GLuint>,
+    /// Buffer reads waiting for the GPU (`read_buffer_later`): the buffer,
+    /// what of it, and the fence after the commands that write it.
+    buffer_reads: RefCell<std::collections::HashMap<u64, (GLuint, usize, usize, gl::types::GLsync)>>,
 }
 
 struct GlPipeline {
@@ -76,6 +79,7 @@ impl GlDevice {
             vertex_arrays: RefCell::new(FxHashMap::default()),
             current_vao: Cell::new(0),
             current_program: Cell::new(0),
+            buffer_reads: RefCell::new(std::collections::HashMap::new()),
             current_topology: Cell::new(gl::TRIANGLES),
             index_format: Cell::new(gl::UNSIGNED_INT),
             texture_samplers: RefCell::new(FxHashMap::default()),
@@ -824,6 +828,37 @@ impl Device for GlDevice {
 
     fn bind_uniform_buffer(&self, slot: u32, buffer: RawId, offset: usize, size: usize) {
         unsafe { gl::BindBufferRange(gl::UNIFORM_BUFFER, slot, buffer as GLuint, offset as GLintptr, size as GLsizeiptr) };
+    }
+
+    fn read_buffer_later(&self, buffer: RawId, offset: usize, size: usize) -> u64 {
+        if size == 0 || buffer == 0 {
+            return super::early_read(vec![0u8; size]);
+        }
+        // Read once a fence after the commands so far has passed (the
+        // caller keeps the buffer until then): reading now would wait.
+        let fence = unsafe { gl::FenceSync(gl::SYNC_GPU_COMMANDS_COMPLETE, 0) };
+        let id = super::early_read(Vec::new());
+        super::take_early_read(id);
+        self.buffer_reads.borrow_mut().insert(id, (buffer as GLuint, offset, size, fence));
+        id
+    }
+
+    fn take_pixels(&self, id: u64) -> Option<Vec<u8>> {
+        if let Some(bytes) = super::take_early_read(id) {
+            return Some(bytes);
+        }
+        let (buffer, offset, size, fence) = *self.buffer_reads.borrow().get(&id)?;
+        let state = unsafe { gl::ClientWaitSync(fence, 0, 0) };
+        if state != gl::ALREADY_SIGNALED && state != gl::CONDITION_SATISFIED {
+            return None;
+        }
+        self.buffer_reads.borrow_mut().remove(&id);
+        let mut bytes = vec![0u8; size];
+        unsafe {
+            gl::DeleteSync(fence);
+            gl::GetNamedBufferSubData(buffer, offset as GLintptr, size as GLsizeiptr, bytes.as_mut_ptr() as *mut std::ffi::c_void);
+        }
+        Some(bytes)
     }
 
     fn bind_storage_buffer(&self, slot: u32, buffer: RawId, offset: usize, size: usize) {
