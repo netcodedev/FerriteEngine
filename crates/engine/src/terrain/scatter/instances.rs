@@ -4,7 +4,7 @@ use std::cell::RefCell;
 
 use cgmath::{EuclideanSpace, InnerSpace, Matrix4, Point3, Vector3, Zero};
 use glfw::WindowEvent;
-use rapier3d::prelude::{ColliderBuilder, ColliderHandle, Pose, Rotation, Vector};
+use rapier3d::prelude::{ColliderBuilder, ColliderHandle, Pose, RigidBodyHandle, Rotation, Vector};
 
 use crate::core::{
     entity::{component::Component, Entity},
@@ -55,9 +55,13 @@ pub struct ScatterInstances {
     /// only (they may get colliders and be felled); a detail cell keeps
     /// nothing but the packed instances.
     placements: Vec<Placement>,
-    /// Colliders these instances added, so they can be taken out again
-    /// without removing the chunk they stand on.
-    colliders: Vec<ColliderHandle>,
+    /// Per placement, its collider while it has one: only instances near
+    /// the camera have them (`sync_colliders`). Kept so they can be taken
+    /// out again without removing the chunk they stand on.
+    colliders: Vec<Option<ColliderHandle>>,
+    /// The body the colliders are parented to (the chunk's), see
+    /// `set_collider_body`.
+    collider_body: Option<RigidBodyHandle>,
     /// The detail cell these are (see `detail`); `None` for landscape
     /// instances.
     cell: Option<CellKey>,
@@ -117,6 +121,11 @@ pub(super) fn lighting_needed(lit_for: Option<LitFor>) -> bool {
 pub fn set_wind_clock(seconds: f32) {
     wind::set_clock(seconds);
 }
+
+/// How far beyond the radius they were given colliders in instances keep
+/// them (`sync_colliders`), so walking to and fro at the edge does not add
+/// and drop them again and again.
+pub const COLLIDER_MARGIN: f32 = 16.0;
 
 /// Edge of the squares instances are culled and tiered by, in metres.
 const CELL_SIZE: f32 = 16.0;
@@ -204,6 +213,7 @@ impl ScatterInstances {
                 },
                 placements: Vec::new(),
                 colliders: Vec::new(),
+                collider_body: None,
                 cell: None,
                 gpu: RefCell::new(None),
             };
@@ -265,6 +275,7 @@ impl ScatterInstances {
             bounds,
             placements: if keep_placements { placements.to_vec() } else { Vec::new() },
             colliders: Vec::new(),
+            collider_body: None,
             cell: None,
             gpu: RefCell::new(None),
         }
@@ -315,6 +326,7 @@ impl ScatterInstances {
             },
             placements: Vec::new(),
             colliders: Vec::new(),
+            collider_body: None,
             cell: None,
             gpu: RefCell::new(None),
         }
@@ -328,8 +340,38 @@ impl ScatterInstances {
         collider: ColliderHandle,
         physics: &mut PhysicsEngine,
     ) -> Option<TakenInstance> {
-        let index = self.colliders.iter().position(|c| *c == collider)?;
-        physics.remove_collider(self.colliders.remove(index));
+        let index = self.colliders.iter().position(|c| *c == Some(collider))?;
+        Some(self.take_index(index, physics))
+    }
+
+    /// Take out the instance of the layer with `salt` that stands at
+    /// `position` (as `TakenInstance` gives it), collider or not.
+    pub fn take_instance_at(
+        &mut self,
+        salt: u64,
+        position: Point3<f32>,
+        physics: &mut PhysicsEngine,
+    ) -> Option<TakenInstance> {
+        let index = self.index_at(salt, position)?;
+        Some(self.take_index(index, physics))
+    }
+
+    fn index_at(&self, salt: u64, position: Point3<f32>) -> Option<usize> {
+        if self.spec.salt != salt {
+            return None;
+        }
+        self.placements.iter().position(|&Placement { position: [x, y, z], .. }| {
+            (x - position.x).abs() < 0.05 && (y - position.y).abs() < 0.05 && (z - position.z).abs() < 0.05
+        })
+    }
+
+    fn take_index(&mut self, index: usize, physics: &mut PhysicsEngine) -> TakenInstance {
+        if let Some(Some(collider)) = self.colliders.get(index).copied() {
+            physics.remove_collider(collider);
+        }
+        if index < self.colliders.len() {
+            self.colliders.remove(index);
+        }
         let Placement { position: [x, y, z], yaw, .. } = self.placements.remove(index);
         let variant_count = self.spec.model.variants.len();
         let variant = pick_variant_index(x, z, variant_count);
@@ -339,32 +381,16 @@ impl ScatterInstances {
         self.frame = rest.frame;
         self.cells_by_variant = rest.cells_by_variant;
         *self.gpu.borrow_mut() = None;
-        Some(TakenInstance {
+        TakenInstance {
             spec: self.spec.clone(),
             variant,
             position: Point3::new(x, y, z),
             yaw,
-        })
-    }
-
-    /// The collider of the instance of the layer with `salt` standing at
-    /// `position` (within a few centimetres), if it is one of these.
-    pub fn collider_at(&self, salt: u64, position: Point3<f32>) -> Option<ColliderHandle> {
-        if self.spec.salt != salt {
-            return None;
         }
-        let index = self.placements.iter().position(|&Placement { position: [x, y, z], .. }| {
-            (x - position.x).abs() < 0.05
-                && (y - position.y).abs() < 0.05
-                && (z - position.z).abs() < 0.05
-        })?;
-        self.colliders.get(index).copied()
     }
 
-    /// The layer and base position of the instance whose collider is
-    /// `collider`, if it is one of these.
     pub fn instance_of(&self, collider: ColliderHandle) -> Option<(u64, Point3<f32>)> {
-        let index = self.colliders.iter().position(|c| *c == collider)?;
+        let index = self.colliders.iter().position(|c| *c == Some(collider))?;
         let [x, y, z] = self.placements[index].position;
         Some((self.spec.salt, Point3::new(x, y, z)))
     }
@@ -382,37 +408,64 @@ impl ScatterInstances {
         self.spec.same_as(spec)
     }
 
-    /// `parent` is the chunk's fixed body; parenting the colliders to it lets
-    /// them be removed together with the chunk.
-    pub fn add_colliders(
-        &mut self,
-        placements: &[Placement],
-        scene: &mut Scene,
-        parent: Option<rapier3d::prelude::RigidBodyHandle>,
-    ) {
-        // The colliders stand and lean as the models do, at the model's own
-        // size (a scaled instance is not scaled here).
-        let variant_count = self.spec.model.variants.len();
-        for p in placements {
-            let [x, y, z] = p.position;
-            let variant_idx = pick_variant_index(x, z, variant_count);
-            let translation = Vector::new(x, y, z);
-            let q = p.rotation();
-            let rotation = Rotation::from_xyzw(q.v.x, q.v.y, q.v.z, q.s);
-            let pose = Pose::from_parts(translation, rotation);
-            let collider = ColliderBuilder::new(self.spec.model.variants[variant_idx].collider_shape.clone())
-                .position(pose)
-                .user_data(collider_tag::SCATTER)
-                .build();
-            self.colliders
-                .push(scene.physics_engine.add_collider(collider, parent));
+    /// Parent the colliders these instances get (`sync_colliders`) to
+    /// `body` (the chunk's fixed body): they go with it.
+    pub fn set_collider_body(&mut self, body: Option<RigidBodyHandle>) {
+        self.collider_body = body;
+        self.colliders.resize(self.placements.len(), None);
+    }
+
+    /// Give the instances within `radius` (on the ground, metres) of
+    /// `near` their colliders, and take them from those beyond `radius +
+    /// COLLIDER_MARGIN`; nothing for instances without placements (detail
+    /// cells). How many colliders were added or removed.
+    pub fn sync_colliders(&mut self, near: Point3<f32>, radius: f32, physics: &mut PhysicsEngine) -> usize {
+        if self.placements.is_empty() {
+            return 0;
         }
+        self.colliders.resize(self.placements.len(), None);
+        let keep = radius + COLLIDER_MARGIN;
+        // The whole block beyond reach and without colliders: nothing to do.
+        let (min, max) = (self.bounds.min, self.bounds.max);
+        let dx = (min.0 as f32 - near.x).max(near.x - max.0 as f32).max(0.0);
+        let dz = (min.2 as f32 - near.z).max(near.z - max.2 as f32).max(0.0);
+        let block_distance = (dx * dx + dz * dz).sqrt();
+        if block_distance > keep && self.colliders.iter().all(Option::is_none) {
+            return 0;
+        }
+        let variant_count = self.spec.model.variants.len();
+        let mut changed = 0;
+        for (placement, collider) in self.placements.iter().zip(self.colliders.iter_mut()) {
+            let [x, y, z] = placement.position;
+            let distance = ((x - near.x).powi(2) + (z - near.z).powi(2)).sqrt();
+            match *collider {
+                None if distance <= radius => {
+                    // The colliders stand and lean as the models do, at the
+                    // model's own size (a scaled instance is not scaled here).
+                    let variant_idx = pick_variant_index(x, z, variant_count);
+                    let q = placement.rotation();
+                    let rotation = Rotation::from_xyzw(q.v.x, q.v.y, q.v.z, q.s);
+                    let pose = Pose::from_parts(Vector::new(x, y, z), rotation);
+                    let shape = self.spec.model.variants[variant_idx].collider_shape.clone();
+                    let built = ColliderBuilder::new(shape).position(pose).user_data(collider_tag::SCATTER).build();
+                    *collider = Some(physics.add_collider(built, self.collider_body));
+                    changed += 1;
+                }
+                Some(handle) if distance > keep => {
+                    physics.remove_collider(handle);
+                    *collider = None;
+                    changed += 1;
+                }
+                _ => {}
+            }
+        }
+        changed
     }
 
     /// Take these instances' colliders out of the physics world. Harmless
     /// if they are already gone with the chunk body.
     pub fn remove_colliders(&mut self, physics: &mut PhysicsEngine) {
-        for handle in self.colliders.drain(..) {
+        for handle in self.colliders.drain(..).flatten() {
             physics.remove_collider(handle);
         }
     }
@@ -491,7 +544,7 @@ impl Component for ScatterInstances {
             + vec_bytes(&self.colliders);
         let name = if self.cell.is_some() { "detail cells: instances" } else { "chunk layers: instances" };
         report.add("scatter", name, 1, instances);
-        report.add("scatter", "instance colliders", self.colliders.len(), 0);
+        report.add("scatter", "instance colliders", self.colliders.iter().flatten().count(), 0);
     }
 
     fn render(
