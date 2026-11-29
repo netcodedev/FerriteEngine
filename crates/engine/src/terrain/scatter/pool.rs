@@ -61,6 +61,11 @@ impl Slice {
         self.start
     }
 
+    /// The page the run is in (see `bind_page_storage`).
+    pub fn page(&self) -> usize {
+        self.page
+    }
+
     /// Bind the page's buffer as the instance buffer in `slot`.
     pub fn bind(&self, slot: u32) {
         POOL.with(|pool| {
@@ -68,6 +73,16 @@ impl Slice {
             gfx::set_vertex_buffer(slot, &pool.pages[self.page].buffer, 0, STRIDE as u32);
         });
     }
+}
+
+/// Bind page `page`'s buffer as the storage buffer in `slot` (for a
+/// compute pass reading the instances, `cull`).
+pub fn bind_page_storage(page: usize, slot: u32) {
+    POOL.with(|pool| {
+        if let Some(page) = pool.borrow().pages.get(page) {
+            gfx::bind_storage_buffer(slot, &page.buffer);
+        }
+    });
 }
 
 impl Drop for Slice {
@@ -96,7 +111,11 @@ impl Pool {
             }
         }
         let capacity = PAGE.max(len);
-        let buffer = gfx::Buffer::new(gfx::BufferUsage::VERTEX, gfx::BufferMemory::Static, capacity as usize * STRIDE);
+        let buffer = gfx::Buffer::new(
+            gfx::BufferUsage::VERTEX | gfx::BufferUsage::STORAGE,
+            gfx::BufferMemory::Static,
+            capacity as usize * STRIDE,
+        );
         let free = if capacity > len { vec![(len, capacity - len)] } else { Vec::new() };
         self.pages.push(Page { buffer, capacity, free });
         (self.pages.len() - 1, 0)
