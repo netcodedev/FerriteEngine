@@ -1,13 +1,13 @@
 layout (location = 0) in vec3 position;
 layout (location = 1) in vec3 normal;
 layout (location = 2) in vec2 texCoords;
-// Per-instance attributes — a column-major mat4 split across four vec4 slots.
-// glVertexAttribDivisor(loc, 1) is set on each so all four advance once per
-// instance.
-layout (location = 3) in vec4 instanceCol0;
-layout (location = 4) in vec4 instanceCol1;
-layout (location = 5) in vec4 instanceCol2;
-layout (location = 6) in vec4 instanceCol3;
+// Per-instance attributes: the instance packed into six words (see
+// `terrain/scatter/packed.rs`), its position relative to the box of its
+// block (`instanceOrigin`, `instanceExtent`).
+layout (location = 3) in uvec4 instanceWords;
+layout (location = 4) in uvec2 instanceTail;
+uniform vec3 instanceOrigin;
+uniform vec3 instanceExtent;
 // RGBA, 8 bits each (white where the file has none).
 layout (location = 7) in uint vertexColor;
 
@@ -24,12 +24,42 @@ uniform int fadeThin;
 // pass tests LEQUAL against the prepass' depth.
 invariant gl_Position;
 
+// The instance's transform, as `Placement::matrix` builds it: moved to
+// its base, leaned from upright onto its up vector (the shortest arc),
+// turned about its own upright axis and scaled.
+mat4 unpackInstance(uvec4 w, uvec2 tail) {
+    vec2 xz = unpackUnorm2x16(w.x);
+    float y = unpackUnorm2x16(w.y).x;
+    vec3 base = instanceOrigin + vec3(xz.x, y, xz.y) * instanceExtent;
+    float yaw = float(w.y >> 16u) * (6.2831853 / 65536.0);
+    // Octahedral, y the axis whose upper half lies inside.
+    vec2 o = unpackSnorm2x16(w.z);
+    vec3 up = vec3(o.x, 1.0 - abs(o.x) - abs(o.y), o.y);
+    if (up.y < 0.0) {
+        vec2 s = vec2(o.x < 0.0 ? -1.0 : 1.0, o.y < 0.0 ? -1.0 : 1.0);
+        up.xz = (1.0 - abs(o.yx)) * s;
+    }
+    up = normalize(up);
+    // Shortest arc from +y to `up`: axis y × up, half angle from 1 + y·up.
+    vec4 q = up.y < -0.999999 ? vec4(1.0, 0.0, 0.0, 0.0) : normalize(vec4(up.z, 0.0, -up.x, 1.0 + up.y));
+    float qx = q.x, qy = q.y, qz = q.z, qw = q.w;
+    mat3 lean = mat3(
+        1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy + qz * qw), 2.0 * (qx * qz - qy * qw),
+        2.0 * (qx * qy - qz * qw), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz + qx * qw),
+        2.0 * (qx * qz + qy * qw), 2.0 * (qy * qz - qx * qw), 1.0 - 2.0 * (qx * qx + qy * qy));
+    float c = cos(yaw), s = sin(yaw);
+    mat3 turn = mat3(c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c);
+    vec2 sxy = unpackHalf2x16(w.w);
+    float sz = unpackHalf2x16(tail.x).x;
+    mat3 m = lean * turn * mat3(sxy.x, 0.0, 0.0, 0.0, sxy.y, 0.0, 0.0, 0.0, sz);
+    return mat4(vec4(m[0], 0.0), vec4(m[1], 0.0), vec4(m[2], 0.0), vec4(base, 1.0));
+}
+
 // After the material's vertex code (`materialWorldOffset`), which moves
 // the vertices (the wind among others).
 void main() {
-    // The bottom row carries the tint less one; put the row back.
-    Tint = vec3(1.0) + vec3(instanceCol0.w, instanceCol1.w, instanceCol2.w);
-    mat4 instanceMat = mat4(vec4(instanceCol0.xyz, 0.0), vec4(instanceCol1.xyz, 0.0), vec4(instanceCol2.xyz, 0.0), instanceCol3);
+    Tint = vec3(unpackHalf2x16(instanceTail.x).y, unpackHalf2x16(instanceTail.y));
+    mat4 instanceMat = unpackInstance(instanceWords, instanceTail);
     mat4 modelTransform = parentTransform * instanceMat;
     vec3 pivot = (modelTransform * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
     float shrink = 1.0;

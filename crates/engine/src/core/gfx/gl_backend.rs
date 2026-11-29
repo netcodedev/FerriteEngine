@@ -43,6 +43,9 @@ pub(super) struct GlDevice {
     framebuffer_srgb: Cell<bool>,
     /// Samples of the default framebuffer.
     window_samples: u32,
+    /// The program of the current pipeline (`dispatch` binds its own and
+    /// puts this one back).
+    current_program: Cell<GLuint>,
 }
 
 struct GlPipeline {
@@ -72,6 +75,7 @@ impl GlDevice {
             pipelines: RefCell::new(Vec::new()),
             vertex_arrays: RefCell::new(FxHashMap::default()),
             current_vao: Cell::new(0),
+            current_program: Cell::new(0),
             current_topology: Cell::new(gl::TRIANGLES),
             index_format: Cell::new(gl::UNSIGNED_INT),
             texture_samplers: RefCell::new(FxHashMap::default()),
@@ -797,6 +801,7 @@ impl Device for GlDevice {
             gl::UseProgram(p.program);
             gl::BindVertexArray(p.vao);
         }
+        self.current_program.set(p.program);
         self.current_vao.set(p.vao);
         self.current_topology.set(topology(p.desc.topology));
         self.stencil_reference.set(super::stencil_reference());
@@ -864,6 +869,60 @@ impl Device for GlDevice {
                 base_vertex,
                 first_instance,
             );
+        }
+    }
+
+    fn draw_indexed_indirect(&self, buffer: RawId, offset: usize, count: u32, stride: u32) {
+        unsafe {
+            gl::BindBuffer(gl::DRAW_INDIRECT_BUFFER, buffer as GLuint);
+            gl::MultiDrawElementsIndirect(
+                self.current_topology.get(),
+                self.index_format.get(),
+                offset as *const GLvoid,
+                count as GLsizei,
+                stride as GLsizei,
+            );
+            gl::BindBuffer(gl::DRAW_INDIRECT_BUFFER, 0);
+        }
+    }
+
+    fn compute(&self) -> bool {
+        true
+    }
+
+    fn create_compute_program(&self, source: &str, label: &str) -> Result<RawId, String> {
+        unsafe {
+            let cs = compile_stage(gl::COMPUTE_SHADER, source, label)?;
+            let program = gl::CreateProgram();
+            gl::AttachShader(program, cs);
+            gl::LinkProgram(program);
+            gl::DeleteShader(cs);
+            let mut success = gl::FALSE as GLint;
+            gl::GetProgramiv(program, gl::LINK_STATUS, &mut success);
+            if success != gl::TRUE as GLint {
+                let log = program_log(program);
+                gl::DeleteProgram(program);
+                return Err(format!("compute program ({label}) failed to link:\n{}", log.trim_end()));
+            }
+            Ok(program as RawId)
+        }
+    }
+
+    fn dispatch(&self, program: RawId, groups: [u32; 3]) {
+        unsafe {
+            // What drew before may still read what the program writes;
+            // GL orders that by itself. What it writes, the commands after
+            // it read as parameters, vertices or from shaders.
+            gl::UseProgram(program as GLuint);
+            gl::DispatchCompute(groups[0], groups[1], groups[2]);
+            gl::MemoryBarrier(
+                gl::SHADER_STORAGE_BARRIER_BIT
+                    | gl::COMMAND_BARRIER_BIT
+                    | gl::VERTEX_ATTRIB_ARRAY_BARRIER_BIT
+                    | gl::UNIFORM_BARRIER_BIT
+                    | gl::BUFFER_UPDATE_BARRIER_BIT,
+            );
+            gl::UseProgram(self.current_program.get());
         }
     }
 
@@ -956,7 +1015,11 @@ impl Device for GlDevice {
 }
 
 unsafe fn compile_stage(stage: GLenum, source: &str, label: &str) -> Result<GLuint, String> {
-    let stage_name = if stage == gl::VERTEX_SHADER { "vertex" } else { "fragment" };
+    let stage_name = match stage {
+        gl::VERTEX_SHADER => "vertex",
+        gl::COMPUTE_SHADER => "compute",
+        _ => "fragment",
+    };
     let c_source = CString::new(source.as_bytes())
         .map_err(|_| format!("{stage_name} shader ({label}) contains a NUL byte"))?;
     let shader = gl::CreateShader(stage);

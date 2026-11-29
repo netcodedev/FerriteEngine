@@ -878,6 +878,7 @@ dependencies = [
  "gl",
  "glfw",
  "gpu-allocator",
+ "half",
  "image",
  "intel_tex_2",
  "kira",

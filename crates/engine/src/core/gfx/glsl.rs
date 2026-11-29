@@ -301,13 +301,22 @@ fn defines(source: &str) -> HashMap<String, String> {
 
 /// Rewrite a GL program (both stages' full sources) for Vulkan.
 pub fn to_vulkan(vertex: &str, fragment: &str) -> Result<VulkanProgram, String> {
-    let stages = [vertex, fragment];
+    rewrite(&[vertex, fragment], true)
+}
+
+/// A compute program made fit for Vulkan the same way: its source comes
+/// back as `vertex` (the fragment is empty).
+pub fn compute_to_vulkan(source: &str) -> Result<VulkanProgram, String> {
+    rewrite(&[source], false)
+}
+
+fn rewrite(stages: &[&str], graphics: bool) -> Result<VulkanProgram, String> {
     let mut params: Vec<Param> = Vec::new();
     let mut samplers: Vec<Sampler> = Vec::new();
     let mut accels: Vec<u32> = Vec::new();
     let mut offset = 0u32;
     let mut per_stage: Vec<Vec<Declaration>> = Vec::new();
-    for source in stages {
+    for &source in stages {
         let found = loose_uniforms(source);
         let defs = defines(source);
         for d in &found {
@@ -406,9 +415,9 @@ pub fn to_vulkan(vertex: &str, fragment: &str) -> Result<VulkanProgram, String> 
             text = replace_statement(&text, &d.text, &replacement);
         }
         text = rebind_blocks(&text, &mut buffers);
-        out.push(finish_stage(&text, &block, out.is_empty()));
+        out.push(finish_stage(&text, &block, graphics && out.is_empty()));
     }
-    let fragment = out.pop().unwrap_or_default();
+    let fragment = if graphics { out.pop().unwrap_or_default() } else { String::new() };
     let vertex = out.pop().unwrap_or_default();
     Ok(VulkanProgram { vertex, fragment, params, blocks, samplers, buffers, accels })
 }

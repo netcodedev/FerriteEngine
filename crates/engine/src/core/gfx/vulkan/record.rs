@@ -236,6 +236,49 @@ impl State {
     }
 
     pub(super) fn draw(&mut self, indexed: Option<i32>, first: u32, count: u32, first_instance: u32, instances: u32) {
+        self.draw_with(indexed, first, count, first_instance, instances, None);
+    }
+
+    /// `count` indexed draws with their parameters in `buffer` (see
+    /// `Device::draw_indexed_indirect`).
+    pub(super) fn draw_indexed_indirect(&mut self, buffer: RawId, offset: usize, count: u32, stride: u32) {
+        self.draw_with(Some(0), 0, 0, 0, 0, Some((buffer, offset, count, stride)));
+    }
+
+    /// Run a compute program (see `Device::dispatch`): outside any
+    /// rendering, after everything recorded before it, and before what
+    /// comes after reads what it wrote.
+    pub(super) fn dispatch(&mut self, program: RawId, groups: [u32; 3]) {
+        let Some(compute) = self.programs.get(&program).map(|p| p.compute) else {
+            return;
+        };
+        if compute == vk::Pipeline::null() {
+            self.warn_once(format!("program {program} dispatched is not a compute program"));
+            return;
+        }
+        self.interrupt_rendering();
+        let cmd = self.cmd();
+        // Draws before may still read what it writes (last frame's
+        // instances, the indirect parameters).
+        self.global_barrier(cmd);
+        unsafe { self.gpu.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, compute) };
+        let point = vk::PipelineBindPoint::COMPUTE;
+        if !(self.push_descriptors(program, &[], point) && self.bind_params(program, point)) {
+            return;
+        }
+        unsafe { self.gpu.device.cmd_dispatch(cmd, groups[0], groups[1], groups[2]) };
+        self.global_barrier(cmd);
+    }
+
+    fn draw_with(
+        &mut self,
+        indexed: Option<i32>,
+        first: u32,
+        count: u32,
+        first_instance: u32,
+        instances: u32,
+        indirect: Option<(RawId, usize, u32, u32)>,
+    ) {
         let Some(entry) = self.pipeline.and_then(|p| self.pipelines.get(&p)) else {
             return;
         };
@@ -303,7 +346,8 @@ impl State {
                 self.gpu.device.cmd_bind_vertex_buffers2(cmd, 0, &buffers[..n], &offsets[..n], None, Some(&strides[..n]));
             }
         }
-        let pushed = self.push_descriptors(program, &images) && self.bind_params(program);
+        let point = vk::PipelineBindPoint::GRAPHICS;
+        let pushed = self.push_descriptors(program, &images, point) && self.bind_params(program, point);
         self.scratch_images = images;
         if !pushed {
             return;
@@ -316,7 +360,15 @@ impl State {
                         return;
                     };
                     self.gpu.device.cmd_bind_index_buffer(cmd, index.0, 0, self.index_type);
-                    self.gpu.device.cmd_draw_indexed(cmd, count, instances, first, base_vertex, first_instance);
+                    match indirect {
+                        Some((buffer, offset, draws, stride)) => {
+                            let Some((parameters, _)) = self.use_buffer(buffer) else {
+                                return;
+                            };
+                            self.gpu.device.cmd_draw_indexed_indirect(cmd, parameters, offset as u64, draws, stride);
+                        }
+                        None => self.gpu.device.cmd_draw_indexed(cmd, count, instances, first, base_vertex, first_instance),
+                    }
                 }
                 None => self.gpu.device.cmd_draw(cmd, count, instances, first, first_instance),
             }

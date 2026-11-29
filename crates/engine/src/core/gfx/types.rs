@@ -279,6 +279,8 @@ impl BufferUsage {
     pub const STORAGE: BufferUsage = BufferUsage(8);
     /// Geometry a ray tracing acceleration structure may be built from.
     pub const RAY_TRACING_INPUT: BufferUsage = BufferUsage(16);
+    /// Indirect draw parameters (`draw_indexed_indirect`).
+    pub const INDIRECT: BufferUsage = BufferUsage(32);
 
     pub fn contains(self, other: BufferUsage) -> bool {
         self.0 & other.0 == other.0
