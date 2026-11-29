@@ -139,6 +139,15 @@ const UPLOAD_BUDGET: Duration = Duration::from_millis(2);
 /// loaded terrain, instead of stalling one frame on every chunk at once.
 const SCATTER_PLANTINGS_PER_FRAME: usize = 4;
 
+/// How far from the camera scattered instances (trees, rocks) have their
+/// colliders, metres on the ground; further out they have none, which
+/// saves the physics world most of them.
+const COLLIDER_RADIUS: f32 = 64.0;
+
+/// How far the camera moves before the colliders are given out around it
+/// again (`ScatterInstances::COLLIDER_MARGIN` keeps them a little longer).
+const COLLIDER_RESYNC: f32 = 4.0;
+
 /// How many detail cells are planted on a chunk per frame (empty ones not
 /// counted).
 const DETAIL_CELLS_PER_FRAME: usize = 8;
@@ -263,6 +272,9 @@ pub struct Terrain {
     /// on the last update: once it is done, the horizon is made again with
     /// what it prepared (roads, say).
     preparing: bool,
+    /// Where the scattered instances' colliders were last given out
+    /// around (`sync_scatter_colliders`).
+    colliders_around: Option<Point3<f32>>,
     /// Loads the chunks around the camera (see `streaming`).
     /// Scatter points worked out off the main thread.
     planting: super::planting::Planting,
@@ -361,6 +373,7 @@ impl Terrain {
             detail_count: (0, 0),
             loaded: ColumnMap::new(),
             preparing: false,
+            colliders_around: None,
             planting: super::planting::Planting::new(),
             streamer: None,
             look: None,
@@ -628,34 +641,36 @@ impl Terrain {
         salt: u64,
         position: Point3<f32>,
     ) -> Option<TakenInstance> {
-        fn find(
-            entity: &Entity,
+        fn visit(
+            entity: &mut Entity,
+            physics: &mut PhysicsEngine,
             salt: u64,
             position: Point3<f32>,
-        ) -> Option<ColliderHandle> {
+        ) -> Option<TakenInstance> {
             if entity.get_own_component::<Terrain>().is_some() {
-                let found = entity.get_children().iter().find_map(|chunk| {
-                    chunk.components().iter().find_map(|component| {
+                // With or without a collider: far away it has none.
+                let taken = entity.get_children_mut().iter_mut().find_map(|chunk| {
+                    chunk.components_mut().iter_mut().find_map(|component| {
                         component
-                            .as_any()
-                            .downcast_ref::<ScatterInstances>()?
-                            .collider_at(salt, position)
+                            .as_any_mut()
+                            .downcast_mut::<ScatterInstances>()?
+                            .take_instance_at(salt, position, physics)
                     })
                 });
-                if found.is_some() {
-                    return found;
+                if let Some(taken) = taken {
+                    if let Some(terrain) = entity.get_component_mut::<Terrain>() {
+                        terrain.scatter.mark_removed(taken.spec.salt, taken.position);
+                    }
+                    return Some(taken);
                 }
             }
             entity
-                .get_children()
-                .iter()
-                .find_map(|child| find(child, salt, position))
+                .get_children_mut()
+                .iter_mut()
+                .find_map(|child| visit(child, physics, salt, position))
         }
-        let collider = scene
-            .get_entities()
-            .iter()
-            .find_map(|entity| find(entity, salt, position));
-        if let Some(taken) = collider.and_then(|c| Self::take_scattered_instance(scene, c)) {
+        let (entities, physics) = scene.entities_and_physics_mut();
+        if let Some(taken) = entities.iter_mut().find_map(|entity| visit(entity, physics, salt, position)) {
             return Some(taken);
         }
         fn mark(
@@ -862,8 +877,12 @@ impl Terrain {
                     .map(|body| body.rigid_body_handle);
                 // Added even when no spot was suitable, so the chunk counts
                 // as done for this layer.
+                // Colliders only near the camera (`sync_scatter_colliders`).
                 let mut instances = ScatterInstances::new(spec, &points);
-                instances.add_colliders(&points, scene, chunk_body);
+                instances.set_collider_body(chunk_body);
+                if let Some(around) = self.colliders_around {
+                    instances.sync_colliders(around, COLLIDER_RADIUS, &mut scene.physics_engine);
+                }
                 chunk_entity.add_component(instances);
                 planted += 1;
             }
@@ -1045,6 +1064,24 @@ impl Terrain {
         &self.mouse_picker
     }
 
+    /// Give the scattered instances (trees, rocks) within `COLLIDER_RADIUS`
+    /// of `eye` their colliders and take them from those that are far away
+    /// again, once the camera moved a few metres: a world of trees keeps
+    /// only the few hundred colliders anyone can bump into.
+    fn sync_scatter_colliders(&mut self, scene: &mut Scene, entity: &mut Entity, eye: Point3<f32>) {
+        if self.colliders_around.is_some_and(|at| cgmath::InnerSpace::magnitude(at - eye) < COLLIDER_RESYNC) {
+            return;
+        }
+        self.colliders_around = Some(eye);
+        for chunk in entity.get_children_mut() {
+            for component in chunk.components_mut() {
+                if let Some(instances) = component.as_any_mut().downcast_mut::<ScatterInstances>() {
+                    instances.sync_colliders(eye, COLLIDER_RADIUS, &mut scene.physics_engine);
+                }
+            }
+        }
+    }
+
     /// Cull the chunks' detail scatter (grass) on the GPU for this pass,
     /// before anything of it draws (see `ScatterInstances::cull_on_gpu`).
     fn cull_scatter(&self, scene: &Scene, entity: &Entity, view_projection: &Matrix4<f32>, transform: &Matrix4<f32>) {
@@ -1147,6 +1184,7 @@ impl Component for Terrain {
             snow_layer::set_water_line(source.sea_level().unwrap_or(NO_WATER_LINE));
         }
         shader::delete_released_vertex_arrays();
+        self.sync_scatter_colliders(scene, entity, eye);
         let planted = self.sync_scatter(scene, entity);
         self.sync_detail(scene, entity, eye);
         let loaded: HashSet<ColumnKey> = entity
