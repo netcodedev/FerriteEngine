@@ -187,10 +187,19 @@ pub trait Device {
             id
         })
     }
-    /// The pixels of a `read_pixels_later` once the GPU has them; `None`
-    /// until then (and for an id taken already).
+    /// `size` bytes of `buffer` from `offset`, once everything recorded so
+    /// far has written them: an id for `take_pixels`. Backends that cannot
+    /// wait later read now (default: zeros, for backends without buffers
+    /// to read).
+    fn read_buffer_later(&self, buffer: RawId, offset: usize, size: usize) -> u64 {
+        let _ = (buffer, offset);
+        early_read(vec![0u8; size])
+    }
+    /// The pixels of a `read_pixels_later` (or bytes of a
+    /// `read_buffer_later`) once the GPU has them; `None` until then (and
+    /// for an id taken already).
     fn take_pixels(&self, id: u64) -> Option<Vec<u8>> {
-        EARLY_READS.with(|reads| reads.borrow_mut().1.remove(&id))
+        take_early_read(id)
     }
 
     /// Samples per pixel of the window's colour (its multisampling).
@@ -1245,6 +1254,22 @@ thread_local! {
         RefCell::new((0, std::collections::HashMap::new()));
 }
 
+/// Keep `bytes` read at once for `take_pixels` (backends that read now).
+pub(crate) fn early_read(bytes: Vec<u8>) -> u64 {
+    EARLY_READS.with(|reads| {
+        let mut reads = reads.borrow_mut();
+        let id = reads.0 + 1;
+        reads.0 = id;
+        reads.1.insert(id, bytes);
+        id
+    })
+}
+
+/// What `early_read` kept under `id` (taken).
+pub(crate) fn take_early_read(id: u64) -> Option<Vec<u8>> {
+    EARLY_READS.with(|reads| reads.borrow_mut().1.remove(&id))
+}
+
 /// `read_pixels` without waiting for the GPU: ask `take_pixels` with the
 /// id in a later frame. Rows as `read_pixels` gives them.
 pub fn read_pixels_later(target: TargetRef, rect: Rect) -> u64 {
@@ -1253,6 +1278,18 @@ pub fn read_pixels_later(target: TargetRef, rect: Rect) -> u64 {
 
 /// The pixels of a `read_pixels_later`, once they are there.
 pub fn take_pixels(id: u64) -> Option<Vec<u8>> {
+    device().take_pixels(id)
+}
+
+/// Read `size` bytes of `buffer` from `offset` back from the GPU without
+/// waiting for it: what every command so far wrote there (a compute
+/// program's results). Ask `take_read` with the id in a later frame.
+pub fn read_buffer_later(buffer: &Buffer, offset: usize, size: usize) -> u64 {
+    device().read_buffer_later(buffer.raw, offset, size.min(buffer.size.saturating_sub(offset)))
+}
+
+/// The bytes of a `read_buffer_later`, once they are there.
+pub fn take_read(id: u64) -> Option<Vec<u8>> {
     device().take_pixels(id)
 }
 

@@ -46,6 +46,7 @@ fn grass() -> NodeKind {
         model: "grass/grass.glb".into(),
         range: SpawnRange::Detail { distance: 60.0.into() },
         collision: false,
+        interactive: None,
         shadows: false.into(),
         wind: 1.0.into(),
         tint: 0.0,

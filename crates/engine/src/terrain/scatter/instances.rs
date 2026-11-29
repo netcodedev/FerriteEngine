@@ -204,8 +204,10 @@ struct ScatterGpu {
 }
 
 impl ScatterInstances {
+    /// Placements are kept (for colliders and felling) only of an
+    /// interactive output.
     pub fn new(spec: &ScatterSpec, placements: &[Placement]) -> Self {
-        Self::build(spec, placements, true)
+        Self::build(spec, placements, spec.interactive)
     }
 
     /// `keep_placements`: keep each placement as given too (for colliders
@@ -302,9 +304,10 @@ impl ScatterInstances {
         }
     }
 
-    /// A detail output's instances on one cell (no colliders).
+    /// A detail output's instances on one cell (colliders only if it is
+    /// interactive).
     pub fn new_detail(spec: &ScatterSpec, cell: CellKey, placements: &[Placement]) -> Self {
-        let mut instances = Self::build(spec, placements, false);
+        let mut instances = Self::build(spec, placements, spec.interactive);
         instances.cell = Some(cell);
         instances
     }
@@ -443,7 +446,7 @@ impl ScatterInstances {
     /// COLLIDER_MARGIN`; nothing for instances without placements (detail
     /// cells). How many colliders were added or removed.
     pub fn sync_colliders(&mut self, near: Point3<f32>, radius: f32, physics: &mut PhysicsEngine) -> usize {
-        if self.placements.is_empty() {
+        if self.placements.is_empty() || !self.spec.interactive {
             return 0;
         }
         self.colliders.resize(self.placements.len(), None);

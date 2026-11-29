@@ -239,6 +239,10 @@ pub struct ScatterSpec {
     pub salt: u64,
     /// Planted over every loaded chunk, or around the camera.
     pub range: ScatterRange,
+    /// Part of the game (`SpawnMesh::interactive`): colliders near the
+    /// camera, kept placements (felling), worked out on the CPU by a
+    /// server.
+    pub interactive: bool,
     /// Whether the models are drawn into the shadow maps.
     pub shadows: bool,
     /// How much they sway in the wind, 0..1.
@@ -260,6 +264,7 @@ impl ScatterSpec {
             graph_key: 0,
             salt: 0,
             range: ScatterRange::Landscape,
+            interactive: true,
             shadows: true,
             wind: 0.0,
             normals_up: 0.0,
@@ -274,6 +279,7 @@ impl ScatterSpec {
             && self.graph_key == other.graph_key
             && self.salt == other.salt
             && self.range == other.range
+            && self.interactive == other.interactive
             && self.shadows == other.shadows
             && self.wind == other.wind
             && self.normals_up == other.normals_up

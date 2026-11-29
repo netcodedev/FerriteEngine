@@ -168,10 +168,10 @@ pub const MAX_SOURCE_POINTS: usize = 2_000_000;
 
 /// Which of a `SpawnMesh`'s random numbers of a point decides whether it
 /// is kept for `SpawnMesh::density`.
-const DENSITY_RAND: u64 = 7;
+pub(super) const DENSITY_RAND: u64 = 7;
 
 /// Smallest spacing of `SurfacePoints`.
-const MIN_SPACING: f32 = 0.05;
+pub(super) const MIN_SPACING: f32 = 0.05;
 
 /// Work `graph` out for `rect` of `ground`. Fails if the graph's structure
 /// is broken (see `ScatterGraph::problems`) or a source would lay too many
@@ -564,7 +564,7 @@ impl SpotGrid {
 
 /// 1 at least `distance + soft` away, 0 nearer than `distance`, fading in
 /// between; nothing in reach (infinite) is far enough.
-fn clearance(away: f32, distance: f32, soft: f32) -> f32 {
+pub(super) fn clearance(away: f32, distance: f32, soft: f32) -> f32 {
     if !away.is_finite() {
         return 1.0;
     }
@@ -575,14 +575,14 @@ fn clearance(away: f32, distance: f32, soft: f32) -> f32 {
 }
 
 /// 1 between `min` and `max`, fading to 0 over `soft` beyond them.
-fn band(value: f32, min: f32, max: f32, soft: f32) -> f32 {
+pub(super) fn band(value: f32, min: f32, max: f32, soft: f32) -> f32 {
     if soft <= 0.0 {
         return (value >= min && value <= max) as u8 as f32;
     }
     smoothstep(min - soft, min, value) * (1.0 - smoothstep(max, max + soft, value))
 }
 
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+pub(super) fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     if edge1 <= edge0 {
         return (x >= edge1) as u8 as f32;
     }
@@ -595,7 +595,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 /// splitmix64's finaliser.
-fn mix(mut z: u64) -> u64 {
+pub(super) fn mix(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9E3779B97F4A7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
@@ -603,6 +603,6 @@ fn mix(mut z: u64) -> u64 {
 }
 
 /// 0..1 from the top 24 bits.
-fn unit(h: u64) -> f32 {
+pub(super) fn unit(h: u64) -> f32 {
     (h >> 40) as f32 / (1u32 << 24) as f32
 }

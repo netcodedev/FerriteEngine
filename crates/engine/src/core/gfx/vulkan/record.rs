@@ -717,6 +717,38 @@ impl State {
         id
     }
 
+    /// `size` bytes of `buffer` from `offset`, copied out after everything
+    /// recorded so far; `take_pixels` hands them out once the GPU ran it.
+    pub(super) fn read_buffer_later(&mut self, buffer: RawId, offset: usize, size: usize) -> u64 {
+        let id = self.id();
+        let read = match self.copy_buffer_out(buffer, offset, size) {
+            Some(pending) => Readback::Pending(pending),
+            None => Readback::Ready(vec![0u8; size]),
+        };
+        self.readbacks.insert(id, read);
+        id
+    }
+
+    fn copy_buffer_out(&mut self, buffer: RawId, offset: usize, size: usize) -> Option<PendingRead> {
+        if size == 0 {
+            return None;
+        }
+        let (source, _) = self.use_buffer(buffer)?;
+        self.interrupt_rendering();
+        let (target, allocation) = self.raw_buffer(
+            size as u64,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            gpu_allocator::MemoryLocation::GpuToCpu,
+            "buffer readback",
+        )?;
+        let cmd = self.cmd();
+        self.global_barrier(cmd);
+        let region = vk::BufferCopy { src_offset: offset as u64, dst_offset: 0, size: size as u64 };
+        unsafe { self.gpu.device.cmd_copy_buffer(cmd, source, target, &[region]) };
+        self.global_barrier(cmd);
+        Some(PendingRead { buffer: target, allocation, serial: self.serial, size })
+    }
+
     /// The pixels of a `read_pixels_later`, once the GPU is done with it.
     pub(super) fn take_pixels(&mut self, id: u64) -> Option<Vec<u8>> {
         self.poll_completed();

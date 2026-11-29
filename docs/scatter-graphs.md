@@ -86,9 +86,33 @@ slope, height, a density value 0..1 and a random seed.
 
 - `Spawn mesh` — model asset, variants with weights, **range** (near:
   only within N m of the camera; far: like today's trees, whole loaded
-  world + impostors), collision on/off, cast shadows on/off, wind amount.
+  world + impostors), **interactive** on/off, cast shadows on/off, wind
+  amount.
 
 Graphs are evaluated off the main thread on the existing planting workers.
+
+### Interactive or looks only (2026-11-30)
+
+`interactive` on a spawn mesh says whether its models are part of the
+game. Unset, landscape outputs are and detail outputs are not.
+
+- **Interactive** (trees, rocks, sticks to pick up): colliders within 64 m
+  of the camera, felling and taking (by layer salt and position, so every
+  peer finds the same one). A dedicated server (headless) works them out
+  on the CPU.
+- **Looks only** (grass, flowers): no colliders, nothing kept but the
+  packed instances. Of no concern to a server.
+
+Where there is a GPU (not on a dedicated server), dense outputs are laid
+out by a compute program, interactive or not (`graph::gpu`,
+`scatter::generate`): a worker bakes the ground the graph reads (height,
+chances, biomes, distances, noise, colour) every 0.5 m, the GPU lays the
+points with the very same random numbers as `evaluate` and reads the
+ground between the samples. Points come out where `evaluate` puts them;
+heights within millimetres, and where a mask fades a point at its very
+edge may go the other way. Sparse outputs (a few trees per chunk) stay on
+the CPU, which is quicker for them, and so do graphs with
+`KeepAwayFrom`, which looks at other points.
 
 ### Two ranges: detail and landscape
 

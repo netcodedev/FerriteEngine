@@ -993,11 +993,24 @@ impl Terrain {
                     };
                     complete.entry((s, cell)).or_insert(true);
                     let floor = coord.floor();
-                    let band = detail::in_band(placements, floor, floor + CHUNK_SIZE_FLOAT);
+                    let mut band = detail::in_band(placements, floor, floor + CHUNK_SIZE_FLOAT);
+                    // What was taken (picked up, felled) stays away.
+                    if spec.interactive {
+                        band.retain(|p| !self.scatter.is_removed(spec.salt, Point3::from(p.position)));
+                    }
                     if !band.is_empty() {
                         planted += 1;
                     }
-                    chunk_entity.add_component(ScatterInstances::new_detail(spec, cell, &band));
+                    let mut instances = ScatterInstances::new_detail(spec, cell, &band);
+                    // An interactive detail output (sticks to pick up, say):
+                    // colliders near the camera, as on the chunks.
+                    if spec.interactive {
+                        instances.set_collider_body(chunk_entity.get_own_component::<RigidBody>().map(|body| body.rigid_body_handle));
+                        if let Some(around) = self.colliders_around {
+                            instances.sync_colliders(around, COLLIDER_RADIUS, &mut scene.physics_engine);
+                        }
+                    }
+                    chunk_entity.add_component(instances);
                 }
             }
         }
