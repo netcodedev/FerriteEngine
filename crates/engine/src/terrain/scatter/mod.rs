@@ -31,6 +31,8 @@ pub mod impostor;
 mod instances;
 mod layer;
 mod model;
+pub mod packed;
+mod pool;
 #[cfg(test)]
 mod tests;
 
@@ -61,9 +63,9 @@ fn vertex_layout() -> gfx::VertexLayout {
     )
 }
 
-/// An instance: its transform's columns at locations 3 to 6.
+/// An instance, packed (`packed`): four words at location 3, two at 4.
 fn instance_layout() -> gfx::VertexLayout {
-    gfx::VertexLayout::packed(3, gfx::StepMode::Instance, &[gfx::VertexFormat::F32x4; 4])
+    gfx::VertexLayout::packed(3, gfx::StepMode::Instance, &[gfx::VertexFormat::U32x4, gfx::VertexFormat::U32x2])
 }
 
 /// The scatter layers of one terrain.
@@ -85,6 +87,8 @@ impl Scatter {
     /// Instances taken out (felled), kept for chunks loaded again.
     pub fn memory_report(&self, report: &mut crate::core::memory::Report) {
         report.add("scatter", "felled instances remembered", self.removed.len(), self.removed.capacity() * 32);
+        let (bytes, used) = pool::usage();
+        report.add("scatter", "instance pool (GPU)", used, bytes);
     }
 
     /// Models are loaded on the first `tick`, on the GL thread; a missing

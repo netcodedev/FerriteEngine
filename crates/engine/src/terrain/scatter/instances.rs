@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use cgmath::{EuclideanSpace, InnerSpace, Matrix4, Point3, Quaternion, Rad, Rotation3, Vector3, Zero};
+use cgmath::{EuclideanSpace, InnerSpace, Matrix4, Point3, Vector3, Zero};
 use glfw::WindowEvent;
 use rapier3d::prelude::{ColliderBuilder, ColliderHandle, Pose, Rotation, Vector};
 
@@ -22,6 +22,8 @@ use super::*;
 use super::{
     detail::CellKey,
     graph::{Placement, ScatterRange},
+    packed::{self, Frame, Packed},
+    pool::Slice,
 };
 
 /// An instance taken out of a `ScatterInstances`.
@@ -36,9 +38,12 @@ pub struct TakenInstance {
 /// One layer's instances on one chunk.
 pub struct ScatterInstances {
     spec: ScatterSpec,
-    /// `instances_by_variant[k]` — placements assigned to variant `k`. Empty slots
-    /// are preserved so indices align with `ScatterModel::variants`.
-    instances_by_variant: Vec<Vec<Matrix4<f32>>>,
+    /// `instances_by_variant[k]` — placements assigned to variant `k`,
+    /// packed (`packed`, relative to `frame`). Empty slots are preserved so
+    /// indices align with `ScatterModel::variants`.
+    instances_by_variant: Vec<Vec<Packed>>,
+    /// The box the packed positions are relative to.
+    frame: Frame,
     /// `cells_by_variant[k]` — runs of `instances_by_variant[k]` (sorted
     /// by cell) standing in the same `CELL_SIZE` square, culled and given
     /// a detail tier together. Empty for `single`, which draws everything.
@@ -46,7 +51,9 @@ pub struct ScatterInstances {
     center: Point3<f32>,
     /// Box around every instance, for frustum culling.
     bounds: ChunkBounds,
-    /// Each instance, in the order of `colliders`.
+    /// Each instance, in the order of `colliders`: landscape instances
+    /// only (they may get colliders and be felled); a detail cell keeps
+    /// nothing but the packed instances.
     placements: Vec<Placement>,
     /// Colliders these instances added, so they can be taken out again
     /// without removing the chunk they stand on.
@@ -128,15 +135,15 @@ pub(super) struct InstanceCell {
 /// runs. `reach`, `low`, `high`: how far a variant extends sideways, down
 /// and up from where it stands.
 pub(super) fn group_into_cells(
-    instances: &mut [Matrix4<f32>],
+    instances: &mut [Placement],
     reach: f32,
     low: f32,
     high: f32,
 ) -> Vec<InstanceCell> {
-    let cell_of = |m: &Matrix4<f32>| {
+    let cell_of = |p: &Placement| {
         (
-            (m.w.x / CELL_SIZE).floor() as i32,
-            (m.w.z / CELL_SIZE).floor() as i32,
+            (p.position[0] / CELL_SIZE).floor() as i32,
+            (p.position[2] / CELL_SIZE).floor() as i32,
         )
     };
     instances.sort_by_key(cell_of);
@@ -150,8 +157,8 @@ pub(super) fn group_into_cells(
         }
         let mut min = [f32::MAX; 3];
         let mut max = [f32::MIN; 3];
-        for m in &instances[start..end] {
-            let (x, y, z) = (m.w.x, m.w.y, m.w.z);
+        for p in &instances[start..end] {
+            let [x, y, z] = p.position;
             min = [min[0].min(x - reach), min[1].min(y + low), min[2].min(z - reach)];
             max = [max[0].max(x + reach), max[1].max(y + high), max[2].max(z + reach)];
         }
@@ -168,22 +175,27 @@ pub(super) fn group_into_cells(
 }
 
 struct ScatterGpu {
-    variants: Vec<Option<VariantGpu>>,
-}
-
-struct VariantGpu {
-    /// The instances' transforms (`instance_layout`).
-    instances: gfx::Buffer,
-    instance_count: u32,
+    /// Every variant's instances, one after the other, in the pool.
+    slice: Slice,
+    /// Per variant: its first instance in `slice` and how many, `None`
+    /// where it has none.
+    variants: Vec<Option<(u32, u32)>>,
 }
 
 impl ScatterInstances {
     pub fn new(spec: &ScatterSpec, placements: &[Placement]) -> Self {
+        Self::build(spec, placements, true)
+    }
+
+    /// `keep_placements`: keep each placement as given too (for colliders
+    /// and felling); otherwise only the packed instances.
+    fn build(spec: &ScatterSpec, placements: &[Placement], keep_placements: bool) -> Self {
         let spec = spec.clone();
         if placements.is_empty() {
             return Self {
                 spec,
                 instances_by_variant: Vec::new(),
+                frame: Frame::UNIT,
                 cells_by_variant: Vec::new(),
                 center: Point3::new(0.0, 0.0, 0.0),
                 bounds: ChunkBounds {
@@ -197,12 +209,10 @@ impl ScatterInstances {
             };
         }
         let variant_count = spec.model.variants.len();
-        let mut instances_by_variant: Vec<Vec<Matrix4<f32>>> =
-            (0..variant_count).map(|_| Vec::new()).collect();
-
+        let mut by_variant: Vec<Vec<Placement>> = (0..variant_count).map(|_| Vec::new()).collect();
         for p in placements {
             let variant_idx = pick_variant_index(p.position[0], p.position[2], variant_count);
-            instances_by_variant[variant_idx].push(p.matrix());
+            by_variant[variant_idx].push(*p);
         }
 
         let sum: Vector3<f32> = placements
@@ -236,18 +246,24 @@ impl ScatterInstances {
             min: (min[0].floor() as i32, min[1].floor() as i32, min[2].floor() as i32),
             max: (max[0].ceil() as i32, max[1].ceil() as i32, max[2].ceil() as i32),
         };
-        let cells_by_variant = instances_by_variant
+        let cells_by_variant = by_variant
             .iter_mut()
             .map(|instances| group_into_cells(instances, reach, low, high))
+            .collect();
+        let frame = Frame::around(placements);
+        let instances_by_variant = by_variant
+            .iter()
+            .map(|instances| instances.iter().map(|p| packed::pack(p, &frame)).collect())
             .collect();
 
         Self {
             spec,
             instances_by_variant,
+            frame,
             cells_by_variant,
             center,
             bounds,
-            placements: placements.to_vec(),
+            placements: if keep_placements { placements.to_vec() } else { Vec::new() },
             colliders: Vec::new(),
             cell: None,
             gpu: RefCell::new(None),
@@ -256,7 +272,7 @@ impl ScatterInstances {
 
     /// A detail output's instances on one cell (no colliders).
     pub fn new_detail(spec: &ScatterSpec, cell: CellKey, placements: &[Placement]) -> Self {
-        let mut instances = Self::new(spec, placements);
+        let mut instances = Self::build(spec, placements, false);
         instances.cell = Some(cell);
         instances
     }
@@ -282,14 +298,15 @@ impl ScatterInstances {
     /// One instance of `variant` at the origin, turned by `yaw`; place it
     /// with the parent transform when drawing.
     pub fn single(spec: &ScatterSpec, variant: usize, yaw: f32) -> Self {
-        let mut instances_by_variant: Vec<Vec<Matrix4<f32>>> =
+        let mut instances_by_variant: Vec<Vec<Packed>> =
             (0..spec.model.variants.len()).map(|_| Vec::new()).collect();
         if let Some(slot) = instances_by_variant.get_mut(variant) {
-            slot.push(Quaternion::from_angle_y(Rad(yaw)).into());
+            slot.push(packed::pack(&Placement::upright([0.0; 3], yaw), &Frame::UNIT));
         }
         Self {
             spec: spec.clone(),
             instances_by_variant,
+            frame: Frame::UNIT,
             cells_by_variant: Vec::new(),
             center: Point3::new(0.0, 0.0, 0.0),
             bounds: ChunkBounds {
@@ -319,6 +336,7 @@ impl ScatterInstances {
         // Rebuilt from what is left; the GPU buffers follow on the next draw.
         let rest = Self::new(&self.spec, &self.placements);
         self.instances_by_variant = rest.instances_by_variant;
+        self.frame = rest.frame;
         self.cells_by_variant = rest.cells_by_variant;
         *self.gpu.borrow_mut() = None;
         Some(TakenInstance {
@@ -408,28 +426,16 @@ impl ScatterInstances {
     }
 }
 
-fn build_instances_gpu(instances_by_variant: &[Vec<Matrix4<f32>>]) -> ScatterGpu {
-    let mut kinds: Vec<Option<VariantGpu>> = Vec::with_capacity(instances_by_variant.len());
+fn build_instances_gpu(instances_by_variant: &[Vec<Packed>]) -> ScatterGpu {
+    let all: Vec<Packed> = instances_by_variant.iter().flatten().copied().collect();
+    let mut variants = Vec::with_capacity(instances_by_variant.len());
+    let mut first = 0;
     for instances in instances_by_variant {
-        if instances.is_empty() {
-            kinds.push(None);
-            continue;
-        }
-
-        // Per-variant instance buffer: each transform's columns.
-        let mut buf: Vec<f32> = Vec::with_capacity(instances.len() * 16);
-        for m in instances {
-            let cols: [[f32; 4]; 4] = (*m).into();
-            for c in &cols {
-                buf.extend_from_slice(c);
-            }
-        }
-        kinds.push(Some(VariantGpu {
-            instances: gfx::Buffer::from_slice(gfx::BufferUsage::VERTEX, gfx::BufferMemory::Static, &buf),
-            instance_count: instances.len() as u32,
-        }));
+        let count = instances.len() as u32;
+        variants.push((count > 0).then_some((first, count)));
+        first += count;
     }
-    ScatterGpu { variants: kinds }
+    ScatterGpu { slice: Slice::new(&all), variants }
 }
 
 /// The tier a shadow map draws at `distance`: one coarser than the view's,
@@ -623,7 +629,13 @@ impl ScatterInstances {
                         .and_then(|material| raytracing::Cutout::of(material, 24))
                         .map(|cutout| cutout.wind_scaled(self.spec.wind));
                     let look = raytracing::Look::of(material, Some(24));
-                    raytracing::add_instances(geometry, cutout, &look, transforms.iter().map(|t| parent_transform * t));
+                    let frame = self.frame;
+                    raytracing::add_instances(
+                        geometry,
+                        cutout,
+                        &look,
+                        transforms.iter().map(|t| parent_transform * packed::matrix(t, &frame)),
+                    );
                 }
             }
         }
@@ -689,6 +701,9 @@ impl ScatterInstances {
             gfx::set_pipeline(shader.pipeline(desc));
             shader.set_uniform_mat4("viewProjection", view_projection);
             shader.set_uniform_mat4("parentTransform", parent_transform);
+            let Frame { origin: o, extent: e } = self.frame;
+            shader.set_uniform_3f("instanceOrigin", o[0], o[1], o[2]);
+            shader.set_uniform_3f("instanceExtent", e[0], e[1], e[2]);
             shader.set_uniform_4f("detailFade", eye.x, eye.z, range, self.spec.fade);
             shader.set_uniform_1i(
                 "fadeThin",
@@ -718,7 +733,7 @@ impl ScatterInstances {
         // (tier, first instance, instances) of what is drawn.
         let mut runs: Vec<(usize, u32, u32)> = Vec::new();
         for (variant_idx, variant_gpu_opt) in gpu.variants.iter().enumerate() {
-            let Some(variant_gpu) = variant_gpu_opt else { continue };
+            let Some((first, instance_count)) = *variant_gpu_opt else { continue };
             let kind = &r.variants[variant_idx];
             let tiers = kind.lods.len();
             runs.clear();
@@ -764,7 +779,7 @@ impl ScatterInstances {
                             }
                         }
                     };
-                    runs.push((tier, 0, variant_gpu.instance_count));
+                    runs.push((tier, 0, instance_count));
                 }
             }
             for lod_idx in 0..tiers {
@@ -792,9 +807,10 @@ impl ScatterInstances {
                     use_program(&shader, desc);
                     material.bind(&shader);
                     sub.bind();
-                    gfx::set_vertex_buffer(1, &variant_gpu.instances, 0, instance_layout().stride);
+                    gpu.slice.bind(1);
+                    let base = gpu.slice.start() + first;
                     for &(_, start, count) in runs.iter().filter(|run| run.0 == lod_idx) {
-                        gfx::draw_indexed_instanced(0, sub.index_count, 0, start, count);
+                        gfx::draw_indexed_instanced(0, sub.index_count, 0, base + start, count);
                     }
                 }
             }

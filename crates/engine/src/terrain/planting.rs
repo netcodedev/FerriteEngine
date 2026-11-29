@@ -134,6 +134,13 @@ impl Planting {
         self.ready.get(&key)
     }
 
+    /// Let go of the points of a detail output `spec` on `cell` (every
+    /// chunk that wanted them has its instances); asked for again if
+    /// another chunk wants them later.
+    pub(super) fn forget_cell(&mut self, cell: CellKey, spec: &ScatterSpec) {
+        self.ready.remove(&(Spot::Cell(cell), spec.salt, spec.graph_key));
+    }
+
     /// Ask the workers for `key`; worked out here (and returned) if there
     /// are none.
     fn ask(&mut self, source: &Arc<dyn TerrainSource>, key: Key, spec: &ScatterSpec) -> Option<Points> {

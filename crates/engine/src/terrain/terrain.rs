@@ -904,6 +904,10 @@ impl Terrain {
             .collect();
         let mut planted = 0;
         let mut count = (0, 0);
+        // Per output and cell: whether every chunk of its column carries
+        // it now. Those cells' points are let go (the instances hold them,
+        // packed); a chunk that comes later asks for them again.
+        let mut complete: HashMap<(usize, CellKey), bool> = HashMap::new();
         for chunk_entity in entity.get_children_mut() {
             let Some((coord, has_ground)) = chunk_entity
                 .get_own_component::<TerrainChunk>()
@@ -951,6 +955,7 @@ impl Terrain {
                 };
                 for &cell in cells {
                     if present.contains(&(s, cell)) {
+                        complete.entry((s, cell)).or_insert(true);
                         continue;
                     }
                     // A chunk without ground grows nothing; it is marked
@@ -960,11 +965,14 @@ impl Terrain {
                         continue;
                     }
                     if planted >= DETAIL_CELLS_PER_FRAME {
+                        complete.insert((s, cell), false);
                         continue;
                     }
                     let Some(placements) = self.planting.cell(&source, cell, spec) else {
+                        complete.insert((s, cell), false);
                         continue;
                     };
+                    complete.entry((s, cell)).or_insert(true);
                     let floor = coord.floor();
                     let band = detail::in_band(placements, floor, floor + CHUNK_SIZE_FLOAT);
                     if !band.is_empty() {
@@ -975,6 +983,11 @@ impl Terrain {
             }
         }
         self.detail_count = count;
+        for ((s, cell), done) in complete {
+            if done {
+                self.planting.forget_cell(cell, &specs[s]);
+            }
+        }
         self.planting.retain_cells(|cell, salt, graph_key| {
             specs.iter().any(|spec| {
                 spec.salt == salt && spec.graph_key == graph_key && detail::keeps_cell(cell, eye.x, eye.z, range(spec))
