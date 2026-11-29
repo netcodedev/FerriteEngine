@@ -23,6 +23,7 @@ use super::{
     detail::CellKey,
     graph::{Placement, ScatterRange},
     packed::{self, Frame, Packed},
+    cull,
     pool::Slice,
 };
 
@@ -61,7 +62,14 @@ pub struct ScatterInstances {
     /// The detail cell these are (see `detail`); `None` for landscape
     /// instances.
     cell: Option<CellKey>,
+    /// Sphere around any one instance, with its centre this high above
+    /// the instance's base, and its radius (with room for the wind's sway):
+    /// what the GPU culls each instance by (`cull`).
+    sphere: (f32, f32),
     gpu: RefCell<Option<ScatterGpu>>,
+    /// What the GPU culled for the pass (`cull_on_gpu`): the pass and, per
+    /// run of cells, its variant, tier and indirect draws.
+    culled: RefCell<Option<(u64, Vec<CulledRun>)>>,
 }
 
 /// What the lighting uniforms of a scatter program were last set for:
@@ -174,6 +182,10 @@ pub(super) fn group_into_cells(
     cells
 }
 
+/// A run of cells the GPU culled (`cull_on_gpu`): its variant, its tier
+/// and its indirect draws.
+type CulledRun = (usize, usize, cull::Culled);
+
 struct ScatterGpu {
     /// Every variant's instances, one after the other, in the pool.
     slice: Slice,
@@ -205,7 +217,9 @@ impl ScatterInstances {
                 placements: Vec::new(),
                 colliders: Vec::new(),
                 cell: None,
+                sphere: (0.0, 0.0),
                 gpu: RefCell::new(None),
+                culled: RefCell::new(None),
             };
         }
         let variant_count = spec.model.variants.len();
@@ -246,6 +260,11 @@ impl ScatterInstances {
             min: (min[0].floor() as i32, min[1].floor() as i32, min[2].floor() as i32),
             max: (max[0].ceil() as i32, max[1].ceil() as i32, max[2].ceil() as i32),
         };
+        let half_height = (high - low) * 0.5;
+        let sphere = (
+            (low + high) * 0.5,
+            (reach * reach + half_height * half_height).sqrt() * (1.0 + cull::SWAY_SHARE) + cull::SWAY_METRES,
+        );
         let cells_by_variant = by_variant
             .iter_mut()
             .map(|instances| group_into_cells(instances, reach, low, high))
@@ -266,7 +285,9 @@ impl ScatterInstances {
             placements: if keep_placements { placements.to_vec() } else { Vec::new() },
             colliders: Vec::new(),
             cell: None,
+            sphere,
             gpu: RefCell::new(None),
+            culled: RefCell::new(None),
         }
     }
 
@@ -316,7 +337,9 @@ impl ScatterInstances {
             placements: Vec::new(),
             colliders: Vec::new(),
             cell: None,
+            sphere: (0.0, 0.0),
             gpu: RefCell::new(None),
+            culled: RefCell::new(None),
         }
     }
 
@@ -730,6 +753,13 @@ impl ScatterInstances {
 
         let planes = matches!(lod, LodChoice::PerCell { .. })
             .then(|| ViewFrustum::planes(view_projection));
+        let reach = self.detail_reach(parent_transform, eye);
+        // What the GPU culled for this pass, if it did (`cull_on_gpu`).
+        let culled_borrow = self.culled.borrow();
+        let culled = match (&*culled_borrow, lod) {
+            (Some((pass, runs)), LodChoice::PerCell { .. }) if in_pass && *pass == current_pass() => Some(runs),
+            _ => None,
+        };
         // (tier, first instance, instances) of what is drawn.
         let mut runs: Vec<(usize, u32, u32)> = Vec::new();
         for (variant_idx, variant_gpu_opt) in gpu.variants.iter().enumerate() {
@@ -737,57 +767,19 @@ impl ScatterInstances {
             let kind = &r.variants[variant_idx];
             let tiers = kind.lods.len();
             runs.clear();
-            let cells = self.cells_by_variant.get(variant_idx);
-            match (lod, &planes, cells) {
-                (LodChoice::PerCell { eye, shadow }, Some(planes), Some(cells))
-                    if !cells.is_empty() =>
-                {
-                    for cell in cells {
-                        let visible = ViewFrustum::is_sphere_visible(planes, cell.center, cell.radius);
-                        ViewFrustum::count(Culled::ScatterCell, visible);
-                        if !visible {
-                            continue;
-                        }
-                        let distance = (cell.center - eye).magnitude();
-                        let tier = if shadow {
-                            shadow_lod_index(distance, tiers)
-                        } else {
-                            pick_lod_index(distance, tiers)
-                        };
-                        // Neighbouring cells of a tier: one draw.
-                        match runs.last_mut() {
-                            Some((last, start, count))
-                                if *last == tier && *start + *count == cell.start =>
-                            {
-                                *count += cell.count;
-                            }
-                            _ => runs.push((tier, cell.start, cell.count)),
-                        }
-                    }
-                }
-                _ => {
-                    let tier = match lod {
-                        LodChoice::Distance(distance) => pick_lod_index(distance, tiers),
-                        LodChoice::Fixed(tier) => tier.min(tiers.saturating_sub(1)),
-                        LodChoice::Shadow(distance) => shadow_lod_index(distance, tiers),
-                        LodChoice::PerCell { eye, shadow } => {
-                            let distance = (self.center - eye).magnitude();
-                            if shadow {
-                                shadow_lod_index(distance, tiers)
-                            } else {
-                                pick_lod_index(distance, tiers)
-                            }
-                        }
-                    };
-                    runs.push((tier, 0, instance_count));
-                }
+            if culled.is_none() {
+                self.cell_runs(variant_idx, tiers, instance_count, lod, planes.as_ref(), reach, &mut runs);
             }
             for lod_idx in 0..tiers {
-                if !runs.iter().any(|run| run.0 == lod_idx) {
+                let drawn = match culled {
+                    Some(culled) => culled.iter().any(|run| run.0 == variant_idx && run.1 == lod_idx),
+                    None => runs.iter().any(|run| run.0 == lod_idx),
+                };
+                if !drawn {
                     continue;
                 }
                 let lod = &kind.lods[lod_idx];
-                for sub in &lod.submeshes {
+                for (submesh, sub) in lod.submeshes.iter().enumerate() {
                     let fallback;
                     let material = match kind.model.material(sub.material_index) {
                         Some(material) => material,
@@ -807,6 +799,13 @@ impl ScatterInstances {
                     use_program(&shader, desc);
                     material.bind(&shader);
                     sub.bind();
+                    if let Some(culled) = culled {
+                        let submesh = submesh as u32;
+                        for &(_, _, job) in culled.iter().filter(|run| run.0 == variant_idx && run.1 == lod_idx) {
+                            cull::draw(current_pass(), job, submesh, 1);
+                        }
+                        continue;
+                    }
                     gpu.slice.bind(1);
                     let base = gpu.slice.start() + first;
                     for &(_, start, count) in runs.iter().filter(|run| run.0 == lod_idx) {
@@ -816,4 +815,165 @@ impl ScatterInstances {
             }
         }
     }
+    /// For a detail output: the camera seen from these instances' frame
+    /// of reference and how far they are drawn, while the parent transform
+    /// only moves them (then whole cells beyond the range are left out).
+    fn detail_reach(&self, parent_transform: &Matrix4<f32>, eye: Point3<f32>) -> Option<(Point3<f32>, f32)> {
+        let ScatterRange::Detail { distance } = self.spec.range else {
+            return None;
+        };
+        let m = parent_transform;
+        let moves_only = [m.x.x, m.y.y, m.z.z] == [1.0; 3]
+            && [m.x.y, m.x.z, m.y.x, m.y.z, m.z.x, m.z.y, m.x.w, m.y.w, m.z.w] == [0.0; 9];
+        (moves_only && distance > 0.0).then(|| (eye - m.w.truncate(), distance))
+    }
+
+    /// The runs of `variant`'s instances to draw as `(tier, first, count)`
+    /// (into `runs`): its cells in view, neighbours of a tier as one run;
+    /// with `reach` (see `detail_reach`) not those wholly beyond the
+    /// range, where the shader shrinks every instance to nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn cell_runs(
+        &self,
+        variant: usize,
+        tiers: usize,
+        instance_count: u32,
+        lod: LodChoice,
+        planes: Option<&[cgmath::Vector4<f32>; 6]>,
+        reach: Option<(Point3<f32>, f32)>,
+        runs: &mut Vec<(usize, u32, u32)>,
+    ) {
+        let cells = self.cells_by_variant.get(variant);
+        match (lod, planes, cells) {
+            (LodChoice::PerCell { eye, shadow }, Some(planes), Some(cells)) if !cells.is_empty() => {
+                for cell in cells {
+                    let visible = ViewFrustum::is_sphere_visible(planes, cell.center, cell.radius);
+                    ViewFrustum::count(Culled::ScatterCell, visible);
+                    if !visible {
+                        continue;
+                    }
+                    if let Some((eye, range)) = reach {
+                        let (dx, dz) = (cell.center.x - eye.x, cell.center.z - eye.z);
+                        if (dx * dx + dz * dz).sqrt() - cell.radius > range {
+                            continue;
+                        }
+                    }
+                    let distance = (cell.center - eye).magnitude();
+                    let tier = if shadow {
+                        shadow_lod_index(distance, tiers)
+                    } else {
+                        pick_lod_index(distance, tiers)
+                    };
+                    // Neighbouring cells of a tier: one draw.
+                    match runs.last_mut() {
+                        Some((last, start, count)) if *last == tier && *start + *count == cell.start => {
+                            *count += cell.count;
+                        }
+                        _ => runs.push((tier, cell.start, cell.count)),
+                    }
+                }
+            }
+            _ => {
+                let tier = match lod {
+                    LodChoice::Distance(distance) => pick_lod_index(distance, tiers),
+                    LodChoice::Fixed(tier) => tier.min(tiers.saturating_sub(1)),
+                    LodChoice::Shadow(distance) => shadow_lod_index(distance, tiers),
+                    LodChoice::PerCell { eye, shadow } => {
+                        let distance = (self.center - eye).magnitude();
+                        if shadow {
+                            shadow_lod_index(distance, tiers)
+                        } else {
+                            pick_lod_index(distance, tiers)
+                        }
+                    }
+                };
+                runs.push((tier, 0, instance_count));
+            }
+        }
+    }
+
+    /// Cull the detail instances of `blocks` (each with its parent
+    /// transform) on the GPU for the pass just begun (`new_pass`), seen
+    /// with `view_projection` from `eye` (`in_view`: the camera's view,
+    /// not a shadow map's). Their draws in this pass then draw only what
+    /// it kept (see `cull`). Nothing where the GPU cannot.
+    pub fn cull_on_gpu(
+        blocks: &[(&ScatterInstances, Matrix4<f32>)],
+        view_projection: &Matrix4<f32>,
+        eye: Point3<f32>,
+        in_view: bool,
+    ) {
+        if blocks.is_empty() || !cull::available() {
+            return;
+        }
+        let planes = ViewFrustum::planes(view_projection);
+        let lod = LodChoice::PerCell { eye, shadow: !in_view };
+        let mut jobs: Vec<cull::Job> = Vec::new();
+        // Per job: its block, variant and tier.
+        let mut owners: Vec<(usize, usize, usize)> = Vec::new();
+        let mut runs = Vec::new();
+        for (index, (block, parent)) in blocks.iter().enumerate() {
+            let ScatterRange::Detail { distance } = block.spec.range else {
+                continue;
+            };
+            if block.is_empty() || (!in_view && !block.spec.shadows) {
+                continue;
+            }
+            if !ViewFrustum::is_bounds_in_frustum_matrix(view_projection, block.bounds) {
+                let cells: usize = block.cells_by_variant.iter().map(Vec::len).sum();
+                ViewFrustum::count_many(Culled::ScatterCell, cells as u32, 0);
+                continue;
+            }
+            block.ensure_gpu();
+            let gpu_borrow = block.gpu.borrow();
+            let Some(gpu) = gpu_borrow.as_ref() else {
+                continue;
+            };
+            let reach = block.detail_reach(parent, eye);
+            for (variant, slot) in gpu.variants.iter().enumerate() {
+                let Some((first, count)) = *slot else { continue };
+                let kind = &block.spec.model.variants[variant];
+                runs.clear();
+                block.cell_runs(variant, kind.lods.len(), count, lod, Some(&planes), reach, &mut runs);
+                for &(tier, start, count) in &runs {
+                    let submeshes: Vec<u32> = kind.lods[tier].submeshes.iter().map(|sub| sub.index_count).collect();
+                    if submeshes.is_empty() || count == 0 {
+                        continue;
+                    }
+                    let Frame { origin, extent } = block.frame;
+                    jobs.push(cull::Job {
+                        parent: *parent,
+                        origin,
+                        extent,
+                        range: distance.max(0.0),
+                        eye: [eye.x, eye.z],
+                        lift: block.sphere.0,
+                        radius: block.sphere.1,
+                        page: gpu.slice.page(),
+                        start: gpu.slice.start() + first + start,
+                        count,
+                        submeshes,
+                    });
+                    owners.push((index, variant, tier));
+                }
+            }
+        }
+        let culled = cull::run(current_pass(), &planes, &jobs);
+        if culled.len() != jobs.len() {
+            return;
+        }
+        let pass = current_pass();
+        for (index, (block, _)) in blocks.iter().enumerate() {
+            let mine: Vec<CulledRun> = owners
+                .iter()
+                .zip(&culled)
+                .filter(|((owner, _, _), _)| *owner == index)
+                .map(|(&(_, variant, tier), &job)| (variant, tier, job))
+                .collect();
+            if matches!(block.spec.range, ScatterRange::Detail { .. }) {
+                *block.culled.borrow_mut() = Some((pass, mine));
+            }
+        }
+    }
 }
+
