@@ -199,7 +199,7 @@ fn generated_programs_compile_for_gl_and_vulkan() {
     for (name, graph) in &graphs {
         for variant in [Variant { cutout: false, lod0: false }, Variant { cutout: true, lod0: false }, Variant { cutout: true, lod0: true }] {
             let code = codegen::generate(graph, variant).unwrap();
-            for pipeline in [Pipeline::Mesh, Pipeline::MeshDepth, Pipeline::Instanced, Pipeline::InstancedDepth, Pipeline::ImpostorBake] {
+            for pipeline in [Pipeline::Mesh, Pipeline::MeshDepth, Pipeline::Instanced, Pipeline::InstancedDepth, Pipeline::InstancedPrepassed, Pipeline::ImpostorBake] {
                 let (vertex, fragment) = sources(&code, pipeline);
                 let stem = format!("{name}-{}{}-{pipeline:?}", variant.cutout as u8, variant.lod0 as u8);
                 for (stage, source) in [("vert", &vertex), ("frag", &fragment)] {
