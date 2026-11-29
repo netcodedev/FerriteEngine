@@ -1,6 +1,6 @@
 //! What the user was looking at in the viewer, kept per machine in
 //! `<project>/.ferrite-cache/editor/viewer.ron`: the seed, the tab, the
-//! layer switches and the 3D camera.
+//! layer switches, which problems are marked and the 3D camera.
 //!
 //! None of this goes into the project file: that file is tracked in git and
 //! compared every 2 s, and a seed step or a camera drag must not rewrite
@@ -16,7 +16,7 @@ use std::{
 
 use ferrite::serde::{Deserialize, Serialize};
 
-use super::{Orbit, Tab, ViewerState, TAB_3D};
+use super::{Orbit, ProblemMarks, Tab, ViewerState, TAB_3D};
 
 /// Below the project folder.
 const FILE: &str = ".ferrite-cache/editor/viewer.ron";
@@ -30,13 +30,21 @@ pub struct Session {
     pub tab: String,
     /// The user's layer switches, per viewer name, by layer name.
     pub layers: BTreeMap<String, BTreeMap<String, bool>>,
+    /// Which problems get crosses: "all", "warnings" or "off".
+    pub problem_marks: String,
     /// Yaw, pitch, distance and target of the 3D camera.
     pub orbit: [f32; 6],
 }
 
 impl Default for Session {
     fn default() -> Self {
-        Self { seed: "0".into(), tab: TAB_3D.into(), layers: BTreeMap::new(), orbit: orbit_array(Orbit::start()) }
+        Self {
+            seed: "0".into(),
+            tab: TAB_3D.into(),
+            layers: BTreeMap::new(),
+            problem_marks: ProblemMarks::All.name().into(),
+            orbit: orbit_array(Orbit::start()),
+        }
     }
 }
 
@@ -56,6 +64,7 @@ impl Session {
             seed: viewer.seed.to_string(),
             tab: viewer.tab.name().to_string(),
             layers: viewer.layers.clone(),
+            problem_marks: viewer.problem_marks.name().into(),
             orbit: orbit_array(viewer.orbit.sanitized()),
         }
     }
@@ -72,6 +81,7 @@ impl Session {
             Tab::Page(self.tab.clone())
         };
         viewer.layers = self.layers.clone();
+        viewer.problem_marks = ProblemMarks::from_name(&self.problem_marks).unwrap_or_default();
         viewer.restore_orbit(array_orbit(self.orbit));
     }
 
@@ -124,6 +134,7 @@ mod tests {
         v.seed = u64::MAX - 3;
         v.tab = Tab::Page("Storey 1".into());
         v.layers.entry("Houses".into()).or_default().insert("Roof".into(), false);
+        v.problem_marks = ProblemMarks::Warnings;
         v.orbit = Orbit { yaw_deg: -20.0, pitch_deg: 60.0, distance: 0.5, target: [1.0, 2.5, -3.0] };
         let dir = scratch("roundtrip");
         Session::capture(&v).save(&dir).unwrap();
@@ -135,6 +146,7 @@ mod tests {
         assert_eq!(w.seed, u64::MAX - 3);
         assert_eq!(w.tab, Tab::Page("Storey 1".into()));
         assert_eq!(w.layers, v.layers);
+        assert_eq!(w.problem_marks, ProblemMarks::Warnings);
         assert_eq!(w.orbit, v.orbit);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -167,6 +179,11 @@ mod tests {
         v.seed = 7;
         Session { seed: "x".into(), ..Session::default() }.apply(&mut v);
         assert_eq!(v.seed, 7);
+        // An older file without problem marks, or an unknown name: all.
+        assert_eq!(Session::from_text("(seed: \"12\")").unwrap().problem_marks, "all");
+        v.problem_marks = ProblemMarks::Off;
+        Session { problem_marks: "some".into(), ..Session::default() }.apply(&mut v);
+        assert_eq!(v.problem_marks, ProblemMarks::All);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

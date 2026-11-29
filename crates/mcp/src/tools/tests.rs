@@ -356,7 +356,7 @@ fn editor_viewer_is_in_the_catalog_and_forwards_as_op_viewer() {
     let v = dispatch(
         &state,
         "editor_viewer",
-        json!({"viewer": "Houses", "seed": "0x11", "camera": {"distance": 0.5}, "layers": {"Roof": false}}),
+        json!({"viewer": "Houses", "seed": "0x11", "camera": {"distance": 0.5}, "layers": {"Roof": false}, "problem_marks": "warnings"}),
     )
     .unwrap();
     assert_eq!(v["op"], "viewer");
@@ -364,6 +364,7 @@ fn editor_viewer_is_in_the_catalog_and_forwards_as_op_viewer() {
     assert_eq!(v["seed"], "0x11");
     assert_eq!(v["camera"]["distance"], 0.5);
     assert_eq!(v["layers"]["Roof"], false);
+    assert_eq!(v["problem_marks"], "warnings");
     editor.join().unwrap();
 }
 

@@ -20,7 +20,7 @@ const FIT_MARGIN: f32 = 0.05;
 /// One wheel notch zooms by this factor (as the 3D view's distance).
 const ZOOM_STEP: f32 = 0.9;
 /// Half the size of the cross that marks a problem, pixels.
-const CROSS_PX: f32 = 6.0;
+pub const CROSS_PX: f32 = 6.0;
 
 /// The view's pixel of the page's point `p` (window pixels, y down).
 pub fn to_px(view: PageView, rect: Rect, p: [f32; 2]) -> [f32; 2] {
@@ -102,9 +102,9 @@ pub fn page_lines(page: &ViewerPage, view: PageView, rect: Rect) -> Vec<(Vec<Lin
     groups.into_iter().map(|(lines, colour, _)| (lines, colour)).collect()
 }
 
-/// A cross of two lines, three pixels wide, at the window pixel `p`.
-pub fn cross_px(p: [f32; 2]) -> Vec<Line> {
-    let h = CROSS_PX;
+/// A cross of two lines, three pixels wide, at the window pixel `p`,
+/// reaching `h` pixels to each side.
+pub fn cross_px(p: [f32; 2], h: f32) -> Vec<Line> {
     let mut lines = wide_line([p[0] - h, p[1] - h], [p[0] + h, p[1] + h], 2);
     lines.extend(wide_line([p[0] - h, p[1] + h], [p[0] + h, p[1] - h], 2));
     lines

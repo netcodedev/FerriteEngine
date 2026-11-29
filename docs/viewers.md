@@ -99,7 +99,7 @@ bound every loop.
 | `lines` | Line sets in a layer and a colour, optionally drawn over the meshes (`on_top`). |
 | `pages` | 2D drawings, one tab each (see below). A page may not be called "3d" in any case. |
 | `stats` | Rows of the Numbers section; a stat with a `number` is kept as min, mean and max by the sweep. |
-| `problems` | Errors, warnings and notes with a short stable `code`, one line of text, and where they are: a page (by index) with a point, and a point in 3D. Both are marked with a red cross. |
+| `problems` | Errors, warnings and notes with a short stable `code`, one line of text, and where they are: a page (by index) with a point, and a point in 3D. Both are marked with a cross: errors red, warnings amber, notes smaller and grey. Which levels get crosses is the user's choice (Layers section, "Problems"). |
 | `texts` | Longer plain text (a plan written out). Not drawn; `editor_viewer` returns it on request. |
 | `bounds` | What Fit frames; `None`: the box round all parts. |
 
@@ -178,7 +178,11 @@ The left column:
 - **Viewer**: which one (when there are several) and the seed: previous,
   the seed as text (decimal or `0x` hex), next, random.
 - **Parameters**: the viewer's properties.
-- **Layers**: a switch per layer.
+- **Layers**: first "Problems", which problems get crosses in the 3D view
+  and on pages: all (the default), warnings and errors, or off. It holds for
+  every viewer and filters only the crosses: the Problems section still
+  lists them all, and a click on one still opens its page. Then a switch per
+  layer.
 - **Check seeds**: how many (500 unless changed), Check or Stop. While it
   runs, its progress; then whether all passed, how many failed, or where
   it stopped; the problems by code (a click shows that code's first seed),
@@ -226,7 +230,7 @@ changes; switching between pages of one size keeps the pan and zoom.
 
 **What is kept.** The project file keeps only which viewer was open and
 each viewer's settings texts (`EditorSettings::viewer`; left out while no
-viewer was ever opened). Seed, tab, layer switches and the 3D camera are
+viewer was ever opened). Seed, tab, layer switches, the problem marks and the 3D camera are
 kept per machine in `<project>/.ferrite-cache/editor/viewer.ron`, which
 git ignores: a seed step or a camera drag never rewrites the project file.
 Both are read when the editor starts; nothing is built until the viewer is
@@ -264,7 +268,10 @@ none only reads. They are applied in this order:
 3. The output is built if anything changed.
 4. `layers` (layer name to shown) and `view` (`"3d"` or a page's name),
    checked against the new output: an unknown name is an error that lists
-   the valid ones and stores nothing.
+   the valid ones and stores nothing. `problem_marks` (`"all"`,
+   `"warnings"` for warnings and errors, or `"off"`) sets which problems
+   get crosses, as the panel's "Problems" choice; a wrong name is refused
+   before anything else is done.
 5. `fit`, then `camera` (`yaw_deg`, `pitch_deg`, `distance`, `target`; the
    fields given overwrite the orbit): a camera given always wins over the
    fit. To stand inside a room, give a `target` in the room and a small
@@ -282,7 +289,8 @@ never switched and the answer carries a `note`.
 
 The answer holds `viewer`, `viewers`, `seed` (as text: a `u64` does not
 fit a JSON number), `properties`, `view` (the tab drawn), `pages`,
-`layers`, `camera`, `bounds`, `stats`, `problems`, `materials`, `build_ms`,
+`layers`, `problem_marks`, `camera`, `bounds`, `stats`, `problems` (all of
+them, whatever `problem_marks` says), `materials`, `build_ms`,
 `triangles`, `model_ms`, `message`, `note`, and `check` once one was
 started. `model_ms` is `null` until the editor has made the model of the
 output, which happens in the next frame while the workspace is shown.

@@ -53,6 +53,46 @@ impl Tab {
     }
 }
 
+/// Which problems are marked with crosses in the 3D view and on pages.
+/// The problems list in the panel shows them all whatever this says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ProblemMarks {
+    /// Notes, warnings and errors.
+    #[default]
+    All,
+    /// Warnings and errors.
+    Warnings,
+    Off,
+}
+
+impl ProblemMarks {
+    /// In the order the panel's dropdown lists them.
+    pub const ALL: [ProblemMarks; 3] = [ProblemMarks::All, ProblemMarks::Warnings, ProblemMarks::Off];
+
+    /// The name MCP and the session file use.
+    pub fn name(self) -> &'static str {
+        match self {
+            ProblemMarks::All => "all",
+            ProblemMarks::Warnings => "warnings",
+            ProblemMarks::Off => "off",
+        }
+    }
+
+    /// The marks `name` stands for (any case); `None` for another name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.name().eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// Whether a problem of `level` gets a cross.
+    pub fn shows(self, level: ProblemLevel) -> bool {
+        match self {
+            ProblemMarks::All => true,
+            ProblemMarks::Warnings => level != ProblemLevel::Note,
+            ProblemMarks::Off => false,
+        }
+    }
+}
+
 /// The 3D view's camera: it looks at `target` from `distance` metres.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Orbit {
@@ -310,6 +350,8 @@ pub struct ViewerState {
     pub tab: Tab,
     /// The user's layer switches: per viewer name, by layer name.
     pub layers: BTreeMap<String, BTreeMap<String, bool>>,
+    /// Which problems get crosses, for every viewer.
+    pub problem_marks: ProblemMarks,
     pub orbit: Orbit,
     pub page_view: PageView,
     /// Fit the page on the next draw (only the panel knows the view's
@@ -373,6 +415,7 @@ impl ViewerState {
             dirty: false,
             tab: Tab::View3d,
             layers: BTreeMap::new(),
+            problem_marks: ProblemMarks::All,
             orbit: Orbit::start(),
             page_view: PageView::default(),
             fit_page: false,
@@ -1365,6 +1408,21 @@ pub(crate) mod tests {
         v.frame_page([400.0, 300.0]);
         assert_eq!(v.page_view.centre, [0.5, 0.5]);
         assert!(!v.fit_page);
+    }
+
+    #[test]
+    fn problem_marks_filter_by_level_and_read_their_names() {
+        use ProblemLevel::*;
+        let marked = |m: ProblemMarks| [Note, Warning, Error].map(|l| m.shows(l));
+        assert_eq!(ProblemMarks::default(), ProblemMarks::All);
+        assert_eq!(marked(ProblemMarks::All), [true, true, true]);
+        assert_eq!(marked(ProblemMarks::Warnings), [false, true, true]);
+        assert_eq!(marked(ProblemMarks::Off), [false, false, false]);
+        for m in ProblemMarks::ALL {
+            assert_eq!(ProblemMarks::from_name(m.name()), Some(m));
+        }
+        assert_eq!(ProblemMarks::from_name(" OFF "), Some(ProblemMarks::Off));
+        assert_eq!(ProblemMarks::from_name("errors"), None);
     }
 
     #[test]

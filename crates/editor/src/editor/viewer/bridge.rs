@@ -13,7 +13,7 @@ use ferrite::core::{
 };
 use serde_json::{json, Map, Value};
 
-use super::{SeedStep, Tab, ViewerState, TAB_3D};
+use super::{ProblemMarks, SeedStep, Tab, ViewerState, TAB_3D};
 
 /// The most seeds one check may run.
 pub const MAX_CHECK: u32 = 100_000;
@@ -28,7 +28,7 @@ pub struct Reply {
 }
 
 /// Do what `request` asks, in this order: open, set, seed, step, build,
-/// layers, view, fit, camera, check; then answer. An error in any step
+/// layers and problem marks, view, fit, camera, check; then answer. An error in any step
 /// leaves the changes of the steps before it in place and says so.
 pub fn request(viewer: &mut ViewerState, request: ViewerRequest) -> Result<Reply, String> {
     // A reload installed this frame, before the viewer's tick saw it: build
@@ -43,10 +43,19 @@ pub fn request(viewer: &mut ViewerState, request: ViewerRequest) -> Result<Reply
             || request.seed.is_some()
             || request.step.is_some()
             || request.layers.is_some()
+            || request.problem_marks.is_some()
             || request.view.is_some()
             || request.fit.is_some()
             || request.camera.is_some(),
     );
+    // Problem marks need no output: a wrong name is refused before anything
+    // is changed.
+    let marks = match &request.problem_marks {
+        Some(name) => Some(ProblemMarks::from_name(name).ok_or_else(|| {
+            format!("unknown problem_marks '{name}' (all, warnings or off)")
+        })?),
+        None => None,
+    };
     let mut changed = false;
     // An error after a change says that the change stays.
     let fail = |changed: bool, message: String| {
@@ -123,6 +132,10 @@ pub fn request(viewer: &mut ViewerState, request: ViewerRequest) -> Result<Reply
         for (name, shown) in switches {
             viewer.set_layer(name, shown);
         }
+        changed = true;
+    }
+    if let Some(marks) = marks {
+        viewer.problem_marks = marks;
         changed = true;
     }
     if let Some(view) = &request.view {
@@ -369,6 +382,7 @@ pub fn answer(viewer: &ViewerState, texts: bool) -> Value {
         "view": viewer.shown_tab().name(),
         "pages": viewer.page_names(),
         "layers": layers,
+        "problem_marks": viewer.problem_marks.name(),
         "camera": { "yaw_deg": o.yaw_deg, "pitch_deg": o.pitch_deg, "distance": o.distance, "target": o.target },
         "bounds": viewer.bounds(),
         "stats": stats,
@@ -501,6 +515,26 @@ mod tests {
         assert_eq!(v.tab, Tab::View3d);
         let reply = request(&mut v, parse(r#"{"layers":{"Glass":false}}"#)).unwrap();
         assert_eq!(reply.answer["layers"][0], json!({"name": "Glass", "shown": false}));
+    }
+
+    #[test]
+    fn problem_marks_are_set_reported_and_checked() {
+        let mut v = opened();
+        let reply = request(&mut v, parse(r#"{}"#)).unwrap();
+        assert_eq!(reply.answer["problem_marks"], json!("all"));
+        let reply = request(&mut v, parse(r#"{"problem_marks":"Warnings"}"#)).unwrap();
+        assert_eq!(reply.answer["problem_marks"], json!("warnings"));
+        assert_eq!(v.problem_marks, ProblemMarks::Warnings);
+        assert!(reply.show);
+        // A wrong name is refused before the seed is changed.
+        let seed = v.seed;
+        let error = request(&mut v, parse(r#"{"seed":"9","problem_marks":"errors"}"#)).err().unwrap();
+        assert!(error.contains("all, warnings or off"), "{error}");
+        assert_eq!((v.seed, v.problem_marks), (seed, ProblemMarks::Warnings));
+        let reply = request(&mut v, parse(r#"{"problem_marks":"off"}"#)).unwrap();
+        assert_eq!(reply.answer["problem_marks"], json!("off"));
+        // The problems are still listed.
+        assert!(reply.answer["problems"].is_array());
     }
 
     #[test]

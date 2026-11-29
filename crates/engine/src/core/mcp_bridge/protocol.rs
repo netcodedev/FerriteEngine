@@ -369,6 +369,10 @@ pub struct ViewerRequest {
     /// Layer name -> shown.
     #[serde(default)]
     pub layers: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Which problems get crosses in the 3D view and on pages: "all",
+    /// "warnings" (warnings and errors) or "off".
+    #[serde(default)]
+    pub problem_marks: Option<String>,
     /// "3d" or a page's name.
     #[serde(default)]
     pub view: Option<String>,
@@ -383,7 +387,7 @@ pub struct ViewerRequest {
     pub texts: Option<bool>,
     /// Switch to the viewer workspace. Default: true when the request names
     /// `viewer` or changes what is shown (`set`, `seed`, `step`, `layers`,
-    /// `view`, `fit`, `camera`); false for a request that only reads or
+    /// `problem_marks`, `view`, `fit`, `camera`); false for a request that only reads or
     /// only concerns `check`.
     #[serde(default)]
     pub show: Option<bool>,

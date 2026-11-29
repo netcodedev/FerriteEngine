@@ -488,7 +488,9 @@ pub fn catalog() -> Vec<Tool> {
              lists its rows, not the request's, and checked against the rows as they are after the \
              one before, so a preset and its archetype can be set together), seed (decimal or 0x text, or a whole \
              number up to 2^53), step (next, previous, random); then the output is built and layers \
-             (layer name -> shown) and view (\"3d\" or a page's name) are checked against it; then fit, \
+             (layer name -> shown), problem_marks (which problems get crosses in the 3D view and on \
+             pages: all, warnings for warnings and errors, or off; the problems list is not filtered; \
+             default all, kept per machine) and view (\"3d\" or a page's name) are checked against it; then fit, \
              then camera (it wins over the fit), then check. The camera orbits its target: the eye is \
              target + distance * (sin yaw * cos pitch, sin pitch, cos yaw * cos pitch), so yaw 0 looks \
              from +z, a positive yaw moves the eye towards +x and a positive pitch looks down from \
@@ -499,7 +501,7 @@ pub fn catalog() -> Vec<Tool> {
              true adds the output's texts. show overrides whether the workspace is switched (default: \
              only for requests that name viewer or change what is shown; a request that only reads or \
              only concerns check does not). The answer: viewer, viewers, seed (text), properties, view, \
-             pages, layers, camera, bounds, stats, problems (level, code, text, page and at, point), \
+             pages, layers, problem_marks, camera, bounds, stats, problems (level, code, text, page and at, point), \
              materials (the distinct material asset paths the parts name: path, parts naming it, and \
              error when it is not used and those parts are drawn in their colour; also a warning \
              problem with code material), build_ms, triangles, model_ms (null until the editor has made the model, which happens \
@@ -512,6 +514,7 @@ pub fn catalog() -> Vec<Tool> {
                 "seed": {"type": ["string", "integer"]},
                 "step": {"type": "string", "enum": ["next", "previous", "random"]},
                 "layers": {"type": "object"},
+                "problem_marks": {"type": "string", "enum": ["all", "warnings", "off"]},
                 "view": {"type": "string"},
                 "fit": {"type": "boolean"},
                 "camera": {

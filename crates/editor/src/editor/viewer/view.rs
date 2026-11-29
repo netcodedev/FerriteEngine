@@ -30,7 +30,7 @@ use ferrite::core::{
         text::{icons, Fonts, Text},
     },
     scene::Scene,
-    viewer::ViewerOutput,
+    viewer::{ProblemLevel, ViewerOutput},
 };
 use ferrite_ui::ui::{
     element_handle::UIElementHandle,
@@ -117,7 +117,7 @@ pub struct ViewerView {
     /// The page's lines in window pixels, by colour, and the crosses at
     /// its problems.
     page_lines: Vec<(Vec<Line>, Vector3<f32>)>,
-    page_crosses: Vec<Line>,
+    page_crosses: [Vec<Line>; 3],
     /// One text per label of the shown page, reused; the shown ones are
     /// listed by index in `labels_shown`.
     labels: Vec<Text>,
@@ -165,7 +165,7 @@ impl ViewerView {
             rects: Vec::new(),
             rects_used: 0,
             page_lines: Vec::new(),
-            page_crosses: Vec::new(),
+            page_crosses: Default::default(),
             labels: Vec::new(),
             labels_shown: Vec::new(),
         }
@@ -254,7 +254,7 @@ impl ViewerView {
         self.page_bg.set_size(Size::new(view.w, view.h));
         self.rects_used = 0;
         self.page_lines.clear();
-        self.page_crosses.clear();
+        self.page_crosses.iter_mut().for_each(Vec::clear);
         self.labels_shown.clear();
         let mut state = self.state.borrow_mut();
         state.viewer.frame_page([view.w, view.h]);
@@ -295,10 +295,11 @@ impl ViewerView {
             self.labels_shown.push(i);
         }
         if let Some(output) = &v.output {
-            for problem in &output.problems {
+            for problem in output.problems.iter().filter(|p| v.problem_marks.shows(p.level)) {
                 if let Some((page_index, at)) = problem.page {
                     if page_index == index {
-                        self.page_crosses.extend(page::cross_px(page::to_px(pv, view, at)));
+                        let half = page::CROSS_PX * mark_scale(problem.level);
+                        self.page_crosses[mark_index(problem.level)].extend(page::cross_px(page::to_px(pv, view, at), half));
                     }
                 }
             }
@@ -324,8 +325,11 @@ impl ViewerView {
         for &i in &self.labels_shown {
             self.labels[i].render();
         }
-        if !self.page_crosses.is_empty() {
-            LineRenderer::render_lines(&ortho, &self.page_crosses, Vector3::new(0.95, 0.3, 0.3), true);
+        for level in MARK_ORDER {
+            let crosses = &self.page_crosses[mark_index(level)];
+            if !crosses.is_empty() {
+                LineRenderer::render_lines(&ortho, crosses, mark_colour(level), true);
+            }
         }
         ferrite_ui::ui::clip::pop(&self.page_bg);
     }
@@ -345,11 +349,14 @@ impl ViewerView {
                         .collect()
                 })
                 .unwrap_or_default();
-            let crosses: Vec<Line> = v
-                .output
-                .as_ref()
-                .map(|o| o.problems.iter().filter_map(|p| p.point).flat_map(cross).collect())
-                .unwrap_or_default();
+            let mut crosses: [Vec<Line>; 3] = Default::default();
+            if let Some(o) = &v.output {
+                for p in o.problems.iter().filter(|p| v.problem_marks.shows(p.level)) {
+                    if let Some(point) = p.point {
+                        crosses[mark_index(p.level)].extend(cross(point, CROSS_M * mark_scale(p.level)));
+                    }
+                }
+            }
             (v.orbit, v.bounds(), v.visible_parts(), lines, crosses)
         };
         let [ex, ey, ez] = orbit.eye();
@@ -387,8 +394,11 @@ impl ViewerView {
         for (segments, colour, on_top) in &lines {
             LineRenderer::render_lines(&vp, segments, *colour, *on_top);
         }
-        if !crosses.is_empty() {
-            LineRenderer::render_lines(&vp, &crosses, Vector3::new(0.95, 0.3, 0.3), true);
+        for level in MARK_ORDER {
+            let crosses = &crosses[mark_index(level)];
+            if !crosses.is_empty() {
+                LineRenderer::render_lines(&vp, crosses, mark_colour(level), true);
+            }
         }
     }
 }
@@ -446,8 +456,41 @@ fn segment(a: [f32; 3], b: [f32; 3]) -> Option<Line> {
 }
 
 /// A small cross of three lines at `p`.
-fn cross(p: [f32; 3]) -> Vec<Line> {
-    let h = 0.25;
+/// Half the size of the 3D cross that marks a problem, metres.
+const CROSS_M: f32 = 0.25;
+
+/// Problem marks are drawn notes first, errors last (on top).
+const MARK_ORDER: [ProblemLevel; 3] = [ProblemLevel::Note, ProblemLevel::Warning, ProblemLevel::Error];
+
+/// Where a level's crosses are kept.
+fn mark_index(level: ProblemLevel) -> usize {
+    match level {
+        ProblemLevel::Error => 0,
+        ProblemLevel::Warning => 1,
+        ProblemLevel::Note => 2,
+    }
+}
+
+/// Errors red, warnings amber, notes a dim grey.
+fn mark_colour(level: ProblemLevel) -> Vector3<f32> {
+    match level {
+        ProblemLevel::Error => Vector3::new(0.95, 0.3, 0.3),
+        ProblemLevel::Warning => Vector3::new(0.95, 0.7, 0.25),
+        ProblemLevel::Note => Vector3::new(0.55, 0.58, 0.64),
+    }
+}
+
+/// Notes get smaller crosses than warnings and errors.
+fn mark_scale(level: ProblemLevel) -> f32 {
+    if level == ProblemLevel::Note {
+        0.6
+    } else {
+        1.0
+    }
+}
+
+/// Three lines through `p`, `h` metres to each side.
+fn cross(p: [f32; 3], h: f32) -> Vec<Line> {
     [[h, 0.0, 0.0], [0.0, h, 0.0], [0.0, 0.0, h]]
         .into_iter()
         .filter_map(|[x, y, z]| segment([p[0] - x, p[1] - y, p[2] - z], [p[0] + x, p[1] + y, p[2] + z]))
@@ -669,6 +712,6 @@ mod tests {
         assert!(segment([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]).is_none());
         let line = segment([0.0; 3], [0.0, 2.0, 0.0]).unwrap();
         assert_eq!(line.length, 2.0);
-        assert_eq!(cross([0.0; 3]).len(), 3);
+        assert_eq!(cross([0.0; 3], CROSS_M).len(), 3);
     }
 }

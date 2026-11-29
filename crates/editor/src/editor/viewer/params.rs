@@ -44,7 +44,7 @@ use super::{
         send, Command, Shared,
     },
     bridge::{parse_seed_text, MAX_CHECK},
-    Check, SeedStep, ViewerState,
+    Check, ProblemMarks, SeedStep, ViewerState,
 };
 
 /// Seeds a check runs unless the user says otherwise.
@@ -182,6 +182,8 @@ pub struct ViewerParams {
     seed_last: (String, u64),
     /// Per layer: its checkbox and the value last written to it.
     layer_boxes: Vec<(String, DataSource<bool>, bool)>,
+    /// The problem marks dropdown's index and the index last written to it.
+    marks_choice: Option<(DataSource<u32>, u32)>,
     /// How many seeds the next check runs (kept across rebuilds).
     check_count: DataSource<i64>,
     /// The check's progress line while it runs.
@@ -231,6 +233,7 @@ impl ViewerParams {
             seed_text: DataSource::new(String::new()),
             seed_last: (String::new(), 0),
             layer_boxes: Vec::new(),
+            marks_choice: None,
             check_count: DataSource::new(DEFAULT_CHECK_COUNT),
             check_progress: DataSource::new(String::new()),
             numbers: Vec::new(),
@@ -392,13 +395,23 @@ impl ViewerParams {
         vec![Box::new(section)]
     }
 
-    /// The output's layers; nothing when it lists none.
+    /// Which problems are marked (a dropdown, first: it holds for the next
+    /// seed's problems too, so it is there with or without problems), then
+    /// the output's layers.
     fn layers_section(&mut self, built: &BuiltFor) -> Vec<Box<dyn UIElement>> {
         self.layer_boxes.clear();
-        if built.layers.is_empty() {
+        self.marks_choice = None;
+        if built.viewer.is_empty() {
             return Vec::new();
         }
         let mut section = Section::new(tr!("viewer.section.layers"), Some(icons::LAYERS), self.width());
+        let marks = self.state.borrow().viewer.problem_marks;
+        let index = marks_index(marks);
+        let source = DataSource::new(index);
+        let options = ProblemMarks::ALL.iter().map(|m| marks_label(*m).to_string()).collect();
+        let dropdown = Dropdown::new(Position::default(), Size::new(self.value_w(), 24.0), options, source.clone());
+        section.add_child(Box::new(FieldRow::new(tr!("viewer.problem_marks"), vec![Box::new(dropdown)])));
+        self.marks_choice = Some((source, index));
         for name in &built.layers {
             let shown = self.state.borrow().viewer.layer_shown(name);
             let source = DataSource::new(shown);
@@ -716,6 +729,21 @@ impl ViewerParams {
             }
         }
 
+        // The problem marks.
+        if let Some((source, last)) = &mut self.marks_choice {
+            let index = source.read();
+            if index != *last {
+                *last = index;
+                viewer.problem_marks = ProblemMarks::ALL.get(index as usize).copied().unwrap_or_default();
+            } else {
+                let shown = marks_index(viewer.problem_marks);
+                if shown != *last {
+                    *last = shown;
+                    source.write(shown);
+                }
+            }
+        }
+
         // The layers.
         for (name, source, last) in &mut self.layer_boxes {
             let v = source.read();
@@ -786,6 +814,20 @@ fn cut(text: &str, chars: usize) -> String {
     let mut cut: String = text.chars().take(chars.saturating_sub(1)).collect();
     cut.push('\u{2026}');
     cut
+}
+
+/// The index of `marks` in the problem marks dropdown.
+fn marks_index(marks: ProblemMarks) -> u32 {
+    ProblemMarks::ALL.iter().position(|m| *m == marks).unwrap_or(0) as u32
+}
+
+/// What the problem marks dropdown says for `marks`.
+fn marks_label(marks: ProblemMarks) -> &'static str {
+    match marks {
+        ProblemMarks::All => tr!("viewer.problem_marks.all"),
+        ProblemMarks::Warnings => tr!("viewer.problem_marks.warnings"),
+        ProblemMarks::Off => tr!("viewer.problem_marks.off"),
+    }
 }
 
 pub fn level_colour(level: ProblemLevel) -> theme::Color {
