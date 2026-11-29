@@ -191,6 +191,108 @@ impl State {
                     fragment,
                     set_layout,
                     layout,
+                    compute: vk::Pipeline::null(),
+                },
+            );
+            Ok(id)
+        }
+    }
+
+    /// A compute program: like `create_program`, one stage, buffers and
+    /// loose uniforms only (no samplers), its pipeline made at once.
+    pub(super) fn create_compute_program(&mut self, source: &str, label: &str) -> Result<RawId, String> {
+        let reflect = glsl::compute_to_vulkan(source)
+            .map_err(|e| format!("compute program ({label}) cannot be made for Vulkan: {e}"))?;
+        if !reflect.samplers.is_empty() || !reflect.accels.is_empty() {
+            return Err(format!("compute program ({label}): samplers and ray queries are not taken (yet)"));
+        }
+        let compiler = self.compiler.as_ref().ok_or("no shader compiler")?;
+        let cs = compile_cached(compiler, &reflect.vertex, shaderc::ShaderKind::Compute, "compute", label)?;
+        let mut buffers: Vec<glsl::BufferBlock> = Vec::new();
+        for b in &reflect.buffers {
+            if !buffers.iter().any(|x| x.slot == b.slot) {
+                buffers.push(*b);
+            }
+        }
+        let stages = vk::ShaderStageFlags::COMPUTE;
+        let bindings: Vec<vk::DescriptorSetLayoutBinding> = buffers
+            .iter()
+            .map(|b| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(glsl::BUFFER_BINDING_BASE + b.slot)
+                    .descriptor_type(if b.storage {
+                        vk::DescriptorType::STORAGE_BUFFER
+                    } else {
+                        vk::DescriptorType::UNIFORM_BUFFER
+                    })
+                    .descriptor_count(1)
+                    .stage_flags(stages)
+            })
+            .collect();
+        if reflect.blocks.len() > MAX_PARAM_BLOCKS {
+            return Err(format!("compute program ({label}) has {} params blocks, at most {MAX_PARAM_BLOCKS}", reflect.blocks.len()));
+        }
+        let params_bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..reflect.blocks.len() as u32)
+            .map(|i| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                    .descriptor_count(1)
+                    .stage_flags(stages)
+            })
+            .collect();
+        unsafe {
+            let device = &self.gpu.device;
+            let module = device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&cs), None)
+                .map_err(|e| format!("compute program ({label}): module: {e}"))?;
+            let set_layout = device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default()
+                        .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
+                        .bindings(&bindings),
+                    None,
+                )
+                .map_err(|e| format!("compute program ({label}): descriptor set layout: {e}"))?;
+            let params_layout = if params_bindings.is_empty() {
+                vk::DescriptorSetLayout::null()
+            } else {
+                device
+                    .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&params_bindings), None)
+                    .map_err(|e| format!("compute program ({label}): params set layout: {e}"))?
+            };
+            let both = [set_layout, params_layout];
+            let layouts = if params_bindings.is_empty() { &both[..1] } else { &both[..] };
+            let layout = device
+                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(layouts), None)
+                .map_err(|e| format!("compute program ({label}): pipeline layout: {e}"))?;
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main");
+            let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+            let compute = match device.create_compute_pipelines(self.pipeline_cache, &info, None) {
+                Ok(p) => p[0],
+                Err((_, e)) => return Err(format!("compute program ({label}): pipeline: {e}")),
+            };
+            let id = self.id();
+            self.programs.insert(
+                id,
+                Prog {
+                    label: label.to_owned(),
+                    blocks: reflect.blocks.iter().map(|&size| ParamBlock { data: vec![0; size as usize], upload: None }).collect(),
+                    params_layout,
+                    units: Vec::new(),
+                    sampler_kinds: Vec::new(),
+                    buffers,
+                    inputs: Vec::new(),
+                    names: reflect.params.iter().enumerate().map(|(i, p)| (p.name.clone(), Err(i))).collect(),
+                    reflect,
+                    vertex: module,
+                    fragment: vk::ShaderModule::null(),
+                    set_layout,
+                    layout,
+                    compute,
                 },
             );
             Ok(id)
@@ -562,7 +664,7 @@ impl State {
 
     /// Push the program's descriptors: `images` from `sampler_bindings`,
     /// the bound buffers, the params block.
-    pub(super) fn push_descriptors(&mut self, program: RawId, images: &[ImageBinding]) -> bool {
+    pub(super) fn push_descriptors(&mut self, program: RawId, images: &[ImageBinding], point: vk::PipelineBindPoint) -> bool {
         let Some(p) = self.programs.get(&program) else {
             return false;
         };
@@ -622,6 +724,7 @@ impl State {
         let mut key = std::mem::take(&mut self.scratch_push);
         key.clear();
         key.push(vk::Handle::as_raw(layout));
+        key.push(point.as_raw() as u64);
         for (binding, info) in &image_infos {
             key.extend([*binding as u64, vk::Handle::as_raw(info.image_view), vk::Handle::as_raw(info.sampler)]);
         }
@@ -668,7 +771,7 @@ impl State {
         }
         if !writes.is_empty() {
             unsafe {
-                self.gpu.push_fn.cmd_push_descriptor_set(self.cmd(), vk::PipelineBindPoint::GRAPHICS, layout, 0, &writes);
+                self.gpu.push_fn.cmd_push_descriptor_set(self.cmd(), point, layout, 0, &writes);
             }
         }
         true
@@ -677,7 +780,7 @@ impl State {
     /// Upload the program's changed params blocks (and those not yet in
     /// this frame's params memory) and bind its params set with their
     /// offsets, unless the same is bound already.
-    pub(super) fn bind_params(&mut self, program: RawId) -> bool {
+    pub(super) fn bind_params(&mut self, program: RawId, point: vk::PipelineBindPoint) -> bool {
         let Some(p) = self.programs.get(&program) else {
             return false;
         };
@@ -753,20 +856,22 @@ impl State {
         if !self.programs[&program].blocks.iter().all(|b| b.upload.is_some_and(|(s, _)| s == serial)) {
             return false;
         }
-        if self.last_params == Some((layout, set, offsets)) {
+        if point == vk::PipelineBindPoint::GRAPHICS && self.last_params == Some((layout, set, offsets)) {
             return true;
         }
         unsafe {
             self.gpu.device.cmd_bind_descriptor_sets(
                 self.cmd(),
-                vk::PipelineBindPoint::GRAPHICS,
+                point,
                 layout,
                 glsl::PARAMS_SET,
                 &[set],
                 &offsets[..count],
             );
         }
-        self.last_params = Some((layout, set, offsets));
+        if point == vk::PipelineBindPoint::GRAPHICS {
+            self.last_params = Some((layout, set, offsets));
+        }
         true
     }
 }

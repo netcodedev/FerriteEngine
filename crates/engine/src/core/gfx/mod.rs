@@ -149,6 +149,27 @@ pub trait Device {
     fn set_index_buffer(&self, buffer: RawId, format: IndexFormat);
     fn draw(&self, first_vertex: u32, vertices: u32, first_instance: u32, instances: u32);
     fn draw_indexed(&self, first_index: u32, indices: u32, base_vertex: i32, first_instance: u32, instances: u32);
+    /// `count` indexed draws whose parameters a buffer holds (GPU written,
+    /// e.g. by `dispatch`): at `offset` in `buffer`, `stride` bytes apart,
+    /// each `DrawIndexedIndirect`.
+    fn draw_indexed_indirect(&self, _buffer: RawId, _offset: usize, _count: u32, _stride: u32) {}
+
+    /// Whether the device runs compute programs and indirect draws (with
+    /// a first instance of their own), see `ComputeProgram`.
+    fn compute(&self) -> bool {
+        false
+    }
+    /// A compute program of one stage (GL's GLSL, as `create_program`
+    /// takes; uniforms set by name as for any program).
+    fn create_compute_program(&self, _source: &str, label: &str) -> Result<RawId, String> {
+        Err(format!("compute program ({label}): the device runs none"))
+    }
+    /// Run `program` over `groups` work groups, with the storage buffers
+    /// bound (`bind_storage_buffer`). What it writes is seen by every
+    /// command after it (draws, their indirect parameters, vertex input)
+    /// and it waits for what came before. Ends a rendering in progress
+    /// (the next draw resumes it).
+    fn dispatch(&self, _program: RawId, _groups: [u32; 3]) {}
     /// Clear planes of the current pass's target inside the viewport.
     fn clear(&self, planes: Planes, color: [f32; 4], depth: f32, stencil: u8);
     fn blit(&self, src: TargetRef, src_rect: Rect, dst: TargetRef, dst_rect: Rect, planes: Planes, linear: bool);
@@ -867,6 +888,58 @@ impl Program {
     }
 }
 
+/// The parameters of one indirect indexed draw, as the GPU reads them
+/// (`draw_indexed_indirect`; Vulkan's and GL's layouts are the same).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawIndexedIndirect {
+    pub index_count: u32,
+    pub instance_count: u32,
+    pub first_index: u32,
+    pub base_vertex: i32,
+    pub first_instance: u32,
+}
+
+/// A compute program (see `Device::dispatch`). Its storage buffers are
+/// declared `layout(std430, binding = n) buffer`, bound with
+/// `bind_storage_buffer(n, …)`; loose uniforms are set by name.
+pub struct ComputeProgram {
+    raw: RawId,
+}
+
+impl ComputeProgram {
+    /// `None` (after logging why) when it does not compile, or the device
+    /// runs no compute programs.
+    pub fn new(source: &str, label: &str) -> Option<Self> {
+        if !supports_compute() {
+            return None;
+        }
+        match device().create_compute_program(source, label) {
+            Ok(raw) => Some(ComputeProgram { raw }),
+            Err(message) => {
+                report_shader_error(&message);
+                None
+            }
+        }
+    }
+
+    pub fn raw(&self) -> RawId {
+        self.raw
+    }
+
+    pub fn set(&self, name: &str, value: UniformValue) {
+        device().set_uniform(self.raw, name, value);
+    }
+}
+
+impl Drop for ComputeProgram {
+    fn drop(&mut self) {
+        if self.raw != 0 {
+            release(Raw::Program(self.raw));
+        }
+    }
+}
+
 fn next_program_serial() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -1105,6 +1178,28 @@ pub fn draw_instanced(first_vertex: u32, vertices: u32, first_instance: u32, ins
 pub fn draw_indexed(first_index: u32, indices: u32, base_vertex: i32) {
     if indices > 0 {
         device().draw_indexed(first_index, indices, base_vertex, 0, 1);
+    }
+}
+
+/// `count` indexed draws with the parameters in `buffer` at `offset`,
+/// `stride` bytes apart (`DrawIndexedIndirect` each), with the current
+/// pipeline, vertex and index buffers. Only where `supports_compute`.
+pub fn draw_indexed_indirect(buffer: &Buffer, offset: usize, count: u32, stride: u32) {
+    if count > 0 {
+        device().draw_indexed_indirect(buffer.raw, offset, count, stride);
+    }
+}
+
+/// Whether compute programs and indirect draws run (`ComputeProgram`,
+/// `draw_indexed_indirect`).
+pub fn supports_compute() -> bool {
+    device().compute()
+}
+
+/// Run `program` over `groups` work groups (see `Device::dispatch`).
+pub fn dispatch(program: &ComputeProgram, groups: [u32; 3]) {
+    if program.raw != 0 && groups.iter().all(|&g| g > 0) {
+        device().dispatch(program.raw, groups);
     }
 }
 

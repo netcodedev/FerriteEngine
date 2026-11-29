@@ -35,6 +35,10 @@ pub struct Gpu {
     pub accel_fn: Option<ash::khr::acceleration_structure::Device>,
     /// Alignment of acceleration structure build scratch memory.
     pub scratch_alignment: u64,
+    /// Indirect draws with a first instance of their own and several per
+    /// call (`drawIndirectFirstInstance`, `multiDrawIndirect`): what GPU
+    /// culling needs.
+    pub indirect: bool,
     pub driver: String,
 }
 
@@ -268,10 +272,16 @@ pub fn create(
         } else {
             1
         };
+        let indirect = {
+            let f = instance.get_physical_device_features(physical);
+            f.draw_indirect_first_instance == vk::TRUE && f.multi_draw_indirect == vk::TRUE
+        };
         let features = vk::PhysicalDeviceFeatures::default()
             .sampler_anisotropy(true)
             .image_cube_array(true)
-            .fill_mode_non_solid(true);
+            .fill_mode_non_solid(true)
+            .draw_indirect_first_instance(indirect)
+            .multi_draw_indirect(indirect);
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
             .host_query_reset(true)
             .buffer_device_address(ray_tracing);
@@ -340,6 +350,7 @@ pub fn create(
             sample_locations,
             accel_fn,
             scratch_alignment,
+            indirect,
             driver,
         })
     }

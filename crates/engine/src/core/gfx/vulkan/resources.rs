@@ -25,7 +25,8 @@ pub(super) const BUFFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from
         | vk::BufferUsageFlags::UNIFORM_BUFFER.as_raw()
         | vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
         | vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
-        | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
+        | vk::BufferUsageFlags::TRANSFER_DST.as_raw()
+        | vk::BufferUsageFlags::INDIRECT_BUFFER.as_raw(),
 );
 
 impl State {
@@ -887,6 +888,9 @@ impl State {
             }
             Raw::Program(id) => {
                 if let Some(p) = self.programs.remove(&id) {
+                    if p.compute != vk::Pipeline::null() {
+                        self.retire(Retired::Pipeline(p.compute));
+                    }
                     self.retire(Retired::Program(p.vertex, p.fragment, p.set_layout, p.layout));
                     if p.params_layout != vk::DescriptorSetLayout::null() {
                         self.retire(Retired::SetLayout(p.params_layout));

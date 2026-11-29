@@ -138,6 +138,9 @@ struct Prog {
     inputs: Vec<(u32, spirv::Scalar)>,
     /// Uniform names: a sampler's index (`Ok`) or a param's (`Err`).
     names: FxHashMap<String, Result<usize, usize>>,
+    /// A compute program's pipeline (its module is `vertex`, `fragment`
+    /// is null); null for a program that draws.
+    compute: vk::Pipeline,
 }
 
 struct ParamBlock {
@@ -929,6 +932,22 @@ impl Device for VkDevice {
 
     fn draw(&self, first_vertex: u32, vertices: u32, first_instance: u32, instances: u32) {
         self.with(|s| s.draw(None, first_vertex, vertices, first_instance, instances))
+    }
+
+    fn draw_indexed_indirect(&self, buffer: RawId, offset: usize, count: u32, stride: u32) {
+        self.with(|s| s.draw_indexed_indirect(buffer, offset, count, stride))
+    }
+
+    fn compute(&self) -> bool {
+        self.with(|s| s.gpu.indirect)
+    }
+
+    fn create_compute_program(&self, source: &str, label: &str) -> Result<RawId, String> {
+        self.with(|s| s.create_compute_program(source, label))
+    }
+
+    fn dispatch(&self, program: RawId, groups: [u32; 3]) {
+        self.with(|s| s.dispatch(program, groups))
     }
 
     fn draw_indexed(&self, first_index: u32, indices: u32, base_vertex: i32, first_instance: u32, instances: u32) {
