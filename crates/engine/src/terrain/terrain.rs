@@ -1045,6 +1045,30 @@ impl Terrain {
         &self.mouse_picker
     }
 
+    /// Cull the chunks' detail scatter (grass) on the GPU for this pass,
+    /// before anything of it draws (see `ScatterInstances::cull_on_gpu`).
+    fn cull_scatter(&self, scene: &Scene, entity: &Entity, view_projection: &Matrix4<f32>, transform: &Matrix4<f32>) {
+        if exposure::in_ground_pass() || crate::core::renderer::raytracing::collecting() {
+            return;
+        }
+        let Some(eye) = Lighting::from_scene(scene).map(|lighting| lighting.camera_position) else {
+            return;
+        };
+        let mut blocks = Vec::new();
+        for child in entity.get_children() {
+            let parent = transform * child.local_transform();
+            for component in child.components() {
+                if let Some(instances) = component.as_any().downcast_ref::<ScatterInstances>() {
+                    if instances.detail_cell().is_some() {
+                        blocks.push((instances, parent));
+                    }
+                }
+            }
+        }
+        let in_view = hdr::draws_to_view() || ssao::in_depth_pass();
+        ScatterInstances::cull_on_gpu(&blocks, view_projection, eye, in_view);
+    }
+
     /// Whether the camera at `eye` is under the ground (a tunnel, a cave).
     /// Not asked of a source still preparing (planning its world, after
     /// the scripts were loaded again, say): its ground may wait for that,
@@ -1265,6 +1289,7 @@ impl Component for Terrain {
         let Some(look) = &self.look else {
             return;
         };
+        self.cull_scatter(scene, entity, view_projection, transform);
         if crate::core::renderer::raytracing::collecting() {
             // Each chunk at the level it is drawn at, so the ground casts
             // the shadows it shows.
