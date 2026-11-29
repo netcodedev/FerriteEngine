@@ -662,6 +662,16 @@ impl ScatterInstances {
             depth: gfx::DepthState::LEQUAL,
             ..Default::default()
         };
+        // After the depth prepass (it draws these instances with the same
+        // vertices, see `depth_pass`), a cut-out material is shaded where
+        // the prepass left its depth and nowhere else: `EQUAL`, no depth
+        // written, a program without `discard` (`InstancedPrepassed`). The
+        // same pixels as `LEQUAL` with the cut-out, but each shaded once.
+        let prepassed = in_pass && !depth_only && gfx::pass_overrides().depth_less_equal;
+        let equal_desc = gfx::PipelineDesc {
+            depth: gfx::DepthState { test: true, write: false, func: gfx::CompareFunc::Equal },
+            ..desc.clone()
+        };
         // Detail instances shrink away towards the edge of their range.
         let range = match self.spec.range {
             ScatterRange::Detail { distance } => distance,
@@ -671,12 +681,12 @@ impl ScatterInstances {
         // Set up the program a submesh's material needs, unless it is the
         // one set up last (the materials of a model mostly share one).
         let mut current: Option<u32> = None;
-        let mut use_program = |shader: &Shader| {
+        let mut use_program = |shader: &Shader, desc: &gfx::PipelineDesc| {
             if current == Some(shader.id()) {
                 return;
             }
             current = Some(shader.id());
-            gfx::set_pipeline(shader.pipeline(&desc));
+            gfx::set_pipeline(shader.pipeline(desc));
             shader.set_uniform_mat4("viewProjection", view_projection);
             shader.set_uniform_mat4("parentTransform", parent_transform);
             shader.set_uniform_4f("detailFade", eye.x, eye.z, range, self.spec.fade);
@@ -774,8 +784,12 @@ impl ScatterInstances {
                     if depth_only && shadow_pass && !material.shadows {
                         continue;
                     }
-                    let shader = material.program(pipeline);
-                    use_program(&shader);
+                    let (shader, desc) = if prepassed && material.is_cutout() {
+                        (material.program(Pipeline::InstancedPrepassed), &equal_desc)
+                    } else {
+                        (material.program(pipeline), &desc)
+                    };
+                    use_program(&shader, desc);
                     material.bind(&shader);
                     sub.bind();
                     gfx::set_vertex_buffer(1, &variant_gpu.instances, 0, instance_layout().stride);

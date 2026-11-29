@@ -49,7 +49,11 @@ void main() {
     }
     vec4 worldPos = modelTransform * vec4(position * shrink, 1.0);
     // Inverse transpose: the parent entity may be scaled non-uniformly.
-    Normal = transpose(inverse(mat3(modelTransform))) * normal;
+    // Written as the cofactor matrix over the determinant, which is the
+    // same matrix for a fraction of what `inverse` costs per vertex.
+    mat3 m = mat3(modelTransform);
+    vec3 c0 = cross(m[1], m[2]);
+    Normal = (mat3(c0, cross(m[2], m[0]), cross(m[0], m[1])) * normal) / dot(m[0], c0);
     MaterialInputs i;
     i.worldPos = worldPos.xyz;
     i.normal = normalize(Normal);

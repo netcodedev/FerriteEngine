@@ -19,6 +19,13 @@ pub enum Pipeline {
     Instanced,
     /// Scatter instances in a depth-only pass.
     InstancedDepth,
+    /// Scatter instances, shaded after a depth prepass drew them: the
+    /// prepass already cut out what a cut-out material leaves out, so the
+    /// shading program never discards and is drawn with the depth test
+    /// `EQUAL` (see `ScatterInstances::draw_lit`). A program without
+    /// `discard` keeps the early depth test, so each pixel is shaded once
+    /// instead of once per blade over it.
+    InstancedPrepassed,
     /// A scatter model pictured for far away (colour and normal).
     ImpostorBake,
 }
@@ -44,6 +51,7 @@ pub fn program(graph: &CompiledGraph, variant: Variant, pipeline: Pipeline) -> R
     // Depth-only programs of what is not cut out share one variant.
     let variant = match pipeline {
         Pipeline::MeshDepth | Pipeline::InstancedDepth => Variant { lod0: false, ..variant },
+        Pipeline::InstancedPrepassed => Variant { cutout: false, ..variant },
         _ => variant,
     };
     let key = (graph.key, variant, pipeline);
@@ -80,7 +88,7 @@ pub fn count() -> usize {
 pub fn sources(code: &super::Generated, pipeline: Pipeline) -> (String, String) {
     let vertex_template = match pipeline {
         Pipeline::Mesh | Pipeline::MeshDepth => MESH_VERTEX,
-        Pipeline::Instanced | Pipeline::InstancedDepth => INSTANCED_VERTEX,
+        Pipeline::Instanced | Pipeline::InstancedDepth | Pipeline::InstancedPrepassed => INSTANCED_VERTEX,
         Pipeline::ImpostorBake => BAKE_VERTEX,
     };
     let vertex = format!(
@@ -97,7 +105,7 @@ pub fn sources(code: &super::Generated, pipeline: Pipeline) -> (String, String) 
     };
     let fragment = match pipeline {
         Pipeline::Mesh => shaded(MESH_FRAGMENT),
-        Pipeline::Instanced => shaded(INSTANCED_FRAGMENT),
+        Pipeline::Instanced | Pipeline::InstancedPrepassed => shaded(INSTANCED_FRAGMENT),
         Pipeline::MeshDepth | Pipeline::InstancedDepth => match &code.opacity {
             Some(opacity) => format!(
                 "#version 460 core\n{INPUTS_GLSL}\n{FRAGMENT_PRELUDE_GLSL}\nuniform vec3 cameraPosition;\n{opacity}\n\
