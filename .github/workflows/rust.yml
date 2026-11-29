@@ -26,11 +26,12 @@ jobs:
       # russimp-sys-ng build script; zlib1g-dev is linked alongside assimp.
       # glfw-sys has no prebuilt Linux libraries and builds GLFW from source,
       # which needs the X11 and Wayland headers.
+      # libasound2-dev is needed by alsa-sys (kira -> cpal) for audio.
       run: |
         sudo apt-get update
         sudo apt-get install -y cmake pkg-config libassimp-dev libclang-dev libssl-dev zlib1g-dev \
           libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
-          libwayland-dev libxkbcommon-dev
+          libwayland-dev libxkbcommon-dev libasound2-dev
       if: matrix.platform == 'ubuntu-latest'
     - uses: Swatinem/rust-cache@v2
     - name: Build
