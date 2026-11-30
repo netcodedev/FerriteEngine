@@ -22,8 +22,8 @@ pub enum Category {
     MaterialGraphs,
     Animations,
     ScatterGraphs,
-    /// The project's scenes (`scenes/`, beside the assets).
     Sounds,
+    /// The project's scenes (`scenes/`, beside the assets).
     Scenes,
 }
 
@@ -542,7 +542,7 @@ mod tests {
         let f = fixture();
         let cards = cards(&f.database, Category::Materials, &f.root, "", &HashSet::new(), &f.scenes);
         assert_eq!(labels(&cards), vec![("materials", "1 asset"), ("Stone", "Material")]);
-        assert_eq!(counts(&f.database, &f.scenes), vec![5, 2, 1, 2, 0, 0, 0, 2]);
+        assert_eq!(counts(&f.database, &f.scenes), vec![5, 2, 1, 2, 0, 0, 0, 0, 2]);
     }
 
     #[test]
