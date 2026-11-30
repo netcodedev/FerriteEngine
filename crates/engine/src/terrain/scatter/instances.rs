@@ -1014,7 +1014,7 @@ impl ScatterInstances {
                 }
             }
         }
-        let culled = cull::run(current_pass(), &planes, &jobs);
+        let culled = cull::run(current_pass(), view_projection, &planes, &jobs);
         if culled.len() != jobs.len() {
             return;
         }

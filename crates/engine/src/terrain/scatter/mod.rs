@@ -34,6 +34,7 @@ mod model;
 pub mod packed;
 mod cull;
 pub mod generate;
+pub mod hiz;
 mod pool;
 #[cfg(test)]
 mod tests;

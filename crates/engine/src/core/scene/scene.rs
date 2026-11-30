@@ -839,6 +839,11 @@ impl Scene {
                     self.render_snow_layer(&view_projection, false);
                     drop(depth_only);
                     ssao.take_depth(target, width, height);
+                    // For culling the grass hidden behind it in the
+                    // shading pass (pictures nothing differently).
+                    if let Some(depth) = ssao.depth_texture() {
+                        crate::terrain::scatter::hiz::build(depth, width as u32, height as u32, &view_projection);
+                    }
                     match (ambient_occlusion, ray_traced_ao, ssao.depth_texture()) {
                         (Some(settings), true, Some(depth)) => {
                             if let Some(ray_traced) = self.ray_traced.borrow_mut().as_mut() {
@@ -965,6 +970,7 @@ impl Scene {
                 entity.render(self, &view_projection, parent_transform);
             }
             ViewFrustum::end_counting();
+            crate::terrain::scatter::hiz::end_view();
             self.render_snow_layer(&view_projection, false);
             if depth_prepass {
                 gfx::set_pass_overrides(gfx::PassOverrides { depth_less_equal: false, ..gfx::pass_overrides() });
