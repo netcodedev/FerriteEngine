@@ -35,11 +35,13 @@ use cgmath::{EuclideanSpace, InnerSpace, Matrix4, Point3, SquareMatrix, Vector3}
 
 mod ao;
 mod denoise;
+mod gpu_instances;
 mod ground;
 mod lamps;
 
 use super::{shader::Shader, taa, texture::Texture};
 pub use ground::{baking_ground, GroundMapPlaces};
+pub use gpu_instances::PackedRun;
 pub use lamps::RT_LIGHT_SHADOW_UNIT;
 use crate::core::gfx::{
     self, BlasGeometry, Format, SamplerDesc, TextureDesc, TextureKind, TlasInstance,
@@ -522,6 +524,7 @@ pub fn collecting() -> bool {
 pub fn begin_collect() {
     FRAME.with(|f| f.set(f.get() + 1));
     INSTANCES.with(|i| i.borrow_mut().clear());
+    gpu_instances::clear();
     SURFACES.with(|c| {
         let mut c = c.borrow_mut();
         c.records.clear();
@@ -547,6 +550,7 @@ pub fn memory_report(report: &mut crate::core::memory::Report) {
     report.add("rays", "mesh structures cached (BLAS)", cached_meshes(), 0);
     report.add("rays", "skinned meshes posed", SKINNED.with(|s| s.borrow().len()), 0);
     report.add("rays", "instances this frame", INSTANCES.with(|i| i.borrow().len()), INSTANCES.with(|i| vec_bytes(&i.borrow())));
+    report.add("rays", "scatter instances written on the GPU", gpu_instances::count(), 0);
 }
 
 pub fn cached_meshes() -> usize {
@@ -595,6 +599,35 @@ pub fn add_instances(
             });
         }
     });
+}
+
+/// A mesh placed at each instance of `runs` (packed scatter instances in
+/// the scatter pool): their records are written on the GPU where it can
+/// (see `gpu_instances`), else the instances go as `transforms` gives them,
+/// as `add_instances` takes them.
+pub fn add_packed_runs<I: IntoIterator<Item = Matrix4<f32>>>(
+    geometry: BlasGeometry,
+    cutout: Option<Cutout>,
+    look: &Look,
+    runs: &[PackedRun],
+    transforms: impl FnOnce() -> I,
+) {
+    if !collecting() || geometry.count < 3 {
+        return;
+    }
+    if !gpu_instances::available() {
+        add_instances(geometry, cutout, look, transforms());
+        return;
+    }
+    let frame = FRAME.with(Cell::get);
+    let Some(blas) = CACHE.with(|c| c.borrow_mut().get(&[geometry], frame)) else {
+        return;
+    };
+    let mask = if look.far { MASK_FAR } else { mask(geometry.opaque) };
+    let custom = SURFACES.with(|c| c.borrow_mut().record(&geometry, cutout.as_ref(), look));
+    for run in runs {
+        gpu_instances::add(*run, blas, mask, custom);
+    }
 }
 
 /// A skinned mesh placed at `transform`, in the pose `key` names (a
@@ -933,7 +966,9 @@ impl RayTracedShadows {
             bytes.resize(std::mem::size_of::<SurfaceRecord>(), 0);
         }
         self.cutouts.replace(&bytes);
-        self.tlas.build(instances);
+        self.instance_count += gpu_instances::count();
+        let tlas = &mut self.tlas;
+        gpu_instances::write(|gpu| tlas.build_with(instances, gpu));
     }
 
     /// Trace and denoise the shadows of `view`, and bind them to

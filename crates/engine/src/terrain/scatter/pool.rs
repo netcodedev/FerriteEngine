@@ -33,6 +33,12 @@ struct Pool {
 
 thread_local! {
     static POOL: RefCell<Pool> = RefCell::new(Pool::default());
+    static WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs written so far (see `scatter::pool_writes`).
+pub fn writes() -> u64 {
+    WRITES.with(std::cell::Cell::get)
 }
 
 /// A run of instances in the pool, given back when dropped.
@@ -46,6 +52,7 @@ impl Slice {
     /// Take a run for `instances` and write them into it.
     pub fn new(instances: &[Packed]) -> Self {
         let len = instances.len() as u32;
+        WRITES.with(|w| w.set(w.get() + 1));
         POOL.with(|pool| {
             let mut pool = pool.borrow_mut();
             let (page, start) = pool.take(len);
