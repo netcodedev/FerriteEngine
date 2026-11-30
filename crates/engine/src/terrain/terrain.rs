@@ -1119,6 +1119,27 @@ impl Terrain {
         ScatterInstances::cull_on_gpu(&blocks, view_projection, eye, in_view);
     }
 
+    /// Cull the far models on the GPU for this pass if it draws them (as
+    /// `render` decides further down), before anything of it draws.
+    fn cull_far_scatter(&self, scene: &Scene, view_projection: &Matrix4<f32>) {
+        let baking = crate::core::renderer::raytracing::baking_ground();
+        if crate::core::renderer::raytracing::collecting()
+            || depth_pass::is_active()
+            || ssao::in_depth_pass()
+            || baking
+            || !hdr::draws_to_view()
+            || self.horizon.mesh().is_none()
+        {
+            return;
+        }
+        let Some(eye) = Lighting::from_scene(scene).map(|lighting| lighting.camera_position) else {
+            return;
+        };
+        if !self.under_ground(eye) {
+            self.far_scatter.cull(view_projection);
+        }
+    }
+
     /// Whether the camera at `eye` is under the ground (a tunnel, a cave).
     /// Not asked of a source still preparing (planning its world, after
     /// the scripts were loaded again, say): its ground may wait for that,
@@ -1341,6 +1362,7 @@ impl Component for Terrain {
             return;
         };
         self.cull_scatter(scene, entity, view_projection, transform);
+        self.cull_far_scatter(scene, view_projection);
         if crate::core::renderer::raytracing::collecting() {
             // Each chunk at the level it is drawn at, so the ground casts
             // the shadows it shows.
