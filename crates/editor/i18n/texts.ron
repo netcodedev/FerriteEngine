@@ -763,6 +763,7 @@
     "viewer.section.problems": (en: "Problems ({count})", de: "Probleme ({count})"),
     "viewer.no_problems": (en: "No problems", de: "Keine Probleme"),
     "viewer.tab.3d": (en: "3D", de: "3D"),
+    "viewer.back_to_scene": (en: "Back to scene", de: "Zurück zur Szene"),
     "viewer.fit": (en: "Fit", de: "Einpassen"),
     "viewer.fit_tip": (en: "Show everything (F)", de: "Alles zeigen (F)"),
     "viewer.hint.3d": (en: "Drag: turn. Shift+drag: move. Wheel: zoom. 1-9: layers", de: "Ziehen: drehen. Umschalt+Ziehen: verschieben. Rad: zoomen. 1-9: Ebenen"),

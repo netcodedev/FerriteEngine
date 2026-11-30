@@ -171,7 +171,8 @@ restart, as for every script.
 
 The Viewers menu in the toolbar lists the registered viewers (it is hidden
 when there are none) and opens one in the viewer workspace. It is not
-available in play mode. Escape goes back to the scene.
+available in play mode. Escape or Back to scene at the left of the
+header goes back to the scene.
 
 The left column:
 
@@ -198,8 +199,8 @@ property names, layers or stats, another number of problems, a check
 started or finished); values follow every frame, so stepping seeds keeps
 the focus and the scroll position.
 
-The view has a header with the title (viewer and seed, or a message), a
-tab per page after "3D", and Fit; below it the 3D view or the page; below
+The view has a header with Back to scene (as Escape), the title (viewer
+and seed, or a message), a tab per page after "3D", and Fit; below it the 3D view or the page; below
 that a line of hints.
 
 | Input | 3D | Page |

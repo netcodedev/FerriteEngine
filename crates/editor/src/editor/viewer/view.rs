@@ -1,5 +1,5 @@
-//! The viewer workspace's main area: a header with the title, one button
-//! per tab and Fit; below it the 3D view of the output's parts (opaque
+//! The viewer workspace's main area: a header with Back to scene, the
+//! title, one button per tab and Fit; below it the 3D view of the output's parts (opaque
 //! ones first, then the see-through ones over them) with its orbit camera,
 //! or a page (`page`) with its rects, lines and labels; below that a line
 //! of hints.
@@ -40,7 +40,7 @@ use ferrite_ui::ui::{
 use glfw::{Action, Glfw, Modifiers, MouseButton, WindowEvent};
 
 use super::{materials, page, super::layout::Rect, Tab};
-use crate::editor::Shared;
+use crate::editor::{send, Command, Shared};
 
 const HEADER_HEIGHT: f32 = 36.0;
 const HINT_HEIGHT: f32 = 22.0;
@@ -105,6 +105,8 @@ pub struct ViewerView {
     /// The tab names the buttons were made for, and the one marked shown.
     tabs_for: (Vec<String>, Option<Tab>),
     fit: Button,
+    /// Back to the scene, at the left (as Escape).
+    back: Button,
     /// The output's revision the model was made for, and the materials
     /// revision its materials were put on for.
     model_for: Option<(u64, u64)>,
@@ -141,8 +143,17 @@ fn header_button(label: &str, on_click: Box<dyn Fn(&mut Scene)>) -> Button {
     button
 }
 
+/// What Back to scene does: the same as Escape.
+fn back_to_scene(state: &Shared) {
+    send(state, Command::CloseViewer);
+}
+
 impl ViewerView {
     pub fn new(state: Shared) -> Self {
+        let back_state = state.clone();
+        let mut back = header_button(tr!("viewer.back_to_scene"), Box::new(move |_| back_to_scene(&back_state)));
+        back.set_icon(icons::ARROW_LEFT);
+        back.fit(24.0);
         let fit_state = state.clone();
         let mut fit = header_button(tr!("viewer.fit"), Box::new(move |_| fit_state.borrow_mut().viewer.fit()));
         fit.set_icon(icons::MAXIMIZE);
@@ -159,6 +170,7 @@ impl ViewerView {
             tabs: Vec::new(),
             tabs_for: (Vec::new(), None),
             fit,
+            back,
             model_for: None,
             drag: None,
             page_bg: PlaneBuilder::new().color(theme::BG_FIELD).build(),
@@ -240,11 +252,11 @@ impl ViewerView {
     }
 
     fn widgets_mut(&mut self) -> impl Iterator<Item = &mut Button> {
-        self.tabs.iter_mut().chain(std::iter::once(&mut self.fit))
+        std::iter::once(&mut self.back).chain(self.tabs.iter_mut()).chain(std::iter::once(&mut self.fit))
     }
 
     fn widgets(&self) -> impl Iterator<Item = &Button> {
-        self.tabs.iter().chain(std::iter::once(&self.fit))
+        std::iter::once(&self.back).chain(self.tabs.iter()).chain(std::iter::once(&self.fit))
     }
 
     /// Lay out the shown page in `view`: frame it, place its rects and
@@ -517,11 +529,14 @@ impl UIElement for ViewerView {
             };
             (title, v.shown_tab())
         };
-        self.title.set_content(&title);
-        self.title.prepare_render_at(Position::new(r.x + 10.0, r.y + theme::center_y(&self.title, HEADER_HEIGHT), Z + 1.0));
-        // The tabs after the title, Fit at the right.
+        // Back at the left, the title after it, then the tabs; Fit at the
+        // right.
         let by = r.y + (HEADER_HEIGHT - 24.0) * 0.5;
-        let mut bx = r.x + 10.0 + self.title.measure_width() + 16.0;
+        self.back.set_offset(Offset { x: r.x + 8.0, y: by });
+        let title_x = r.x + 8.0 + self.back.get_size().width + 10.0;
+        self.title.set_content(&title);
+        self.title.prepare_render_at(Position::new(title_x, r.y + theme::center_y(&self.title, HEADER_HEIGHT), Z + 1.0));
+        let mut bx = title_x + self.title.measure_width() + 16.0;
         for button in &mut self.tabs {
             button.set_offset(Offset { x: bx, y: by });
             bx += button.get_size().width + 4.0;
@@ -705,6 +720,15 @@ mod tests {
         assert!(follow_drag(&mut drag, false, (40.0, 8.0)).is_none());
         assert!(drag.is_none());
         assert!(follow_drag(&mut drag, true, (50.0, 8.0)).is_none());
+    }
+
+    #[test]
+    fn back_to_scene_leaves_the_viewer_as_escape_does() {
+        let state = crate::editor::EditorState::new();
+        back_to_scene(&state);
+        let commands = &state.borrow().commands;
+        assert_eq!(commands.len(), 1);
+        assert!(matches!(commands[0], Command::CloseViewer));
     }
 
     #[test]
