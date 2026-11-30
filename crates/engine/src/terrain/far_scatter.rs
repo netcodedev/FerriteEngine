@@ -13,6 +13,7 @@
 //! have got to.
 
 use std::{
+    cell::Cell,
     collections::HashSet,
     rc::Rc,
     sync::{
@@ -33,6 +34,7 @@ use crate::core::{
 };
 
 use super::{
+    far_cull,
     scatter::graph::{evaluate, Ground, NodeId, Rect, ScatterGraph},
     columns::{ColumnMap, COLUMNS_GLSL},
     horizon::{self, HeightGrid, SINK},
@@ -243,8 +245,8 @@ impl PartialEq for Key {
 struct Batch {
     model: Rc<ScatterModel>,
     variant: usize,
-    /// `[x, y, z, turn, scale]` of each model (`instance_layout`).
-    instances: gfx::Buffer,
+    /// Its first model in `FarScatter::instances`, and how many.
+    first: u32,
     count: u32,
 }
 
@@ -281,6 +283,11 @@ pub struct FarScatter {
     /// latest is started once it has stopped.
     pending: Option<Pending>,
     batches: Vec<Batch>,
+    /// `[x, y, z, turn, scale]` of each model (`instance_layout`), the
+    /// batches' back to back.
+    instances: Option<gfx::Buffer>,
+    /// The GPU's cull of this pass (`cull`), if it ran.
+    culled: Cell<Option<u64>>,
     /// The corners of a picture's card, shared by every batch.
     corners: Option<gfx::Buffer>,
     /// Which columns around the camera's carry their chunks' own models.
@@ -294,6 +301,8 @@ impl FarScatter {
             made: None,
             pending: None,
             batches: Vec::new(),
+            instances: None,
+            culled: Cell::new(None),
             corners: None,
             planted: ColumnMap::new(),
             shader: None,
@@ -306,6 +315,7 @@ impl FarScatter {
         self.cancel_pending();
         self.pending = None;
         self.batches.clear();
+        self.instances = None;
     }
 
     /// Give up the placement running, if any (it stops early).
@@ -368,6 +378,7 @@ impl FarScatter {
         }
         if wanted.layers.is_empty() {
             self.batches.clear();
+            self.instances = None;
             self.made = Some(wanted);
             self.cancel_pending();
             self.pending = None;
@@ -407,6 +418,7 @@ impl FarScatter {
 
     fn upload(&mut self, specs: &[ScatterSpec], placed: Placed) {
         self.batches.clear();
+        self.instances = None;
         if crate::core::headless::is_headless() {
             return;
         }
@@ -424,6 +436,7 @@ impl FarScatter {
             let corners: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
             gfx::Buffer::from_slice(gfx::BufferUsage::VERTEX, gfx::BufferMemory::Static, &corners)
         });
+        let mut all: Vec<[f32; 5]> = Vec::new();
         for (spec, variants) in specs.iter().zip(placed) {
             for (variant, models) in variants.into_iter().enumerate() {
                 if models.is_empty() {
@@ -432,11 +445,42 @@ impl FarScatter {
                 self.batches.push(Batch {
                     model: spec.model.clone(),
                     variant,
-                    instances: gfx::Buffer::from_slice(gfx::BufferUsage::VERTEX, gfx::BufferMemory::Static, &models),
+                    first: all.len() as u32,
                     count: models.len() as u32,
                 });
+                all.extend_from_slice(&models);
             }
         }
+        if !all.is_empty() {
+            // Read by the GPU's cull too (`far_cull`).
+            let usage = gfx::BufferUsage::VERTEX | gfx::BufferUsage::STORAGE;
+            self.instances = Some(gfx::Buffer::from_slice(usage, gfx::BufferMemory::Static, &all));
+        }
+    }
+
+    /// Cull the models for the camera's view `view_projection` on the GPU
+    /// (see `far_cull`), before the pass that `draw`s them begins drawing.
+    /// Where the GPU cannot, `draw` draws them all as before.
+    pub fn cull(&self, view_projection: &Matrix4<f32>) {
+        self.culled.set(None);
+        let Some(instances) = &self.instances else {
+            return;
+        };
+        // The size of each batch's card (its pictures are made now if they
+        // are not yet, as `draw` would).
+        let jobs: Vec<far_cull::Job> = self
+            .batches
+            .iter()
+            .map(|batch| {
+                let card = batch
+                    .model
+                    .impostors()
+                    .get(batch.variant)
+                    .map_or([0.0; 3], |i| [i.half_width, i.bottom, i.top]);
+                far_cull::Job { first: batch.first, count: batch.count, card }
+            })
+            .collect();
+        self.culled.set(far_cull::run(view_projection, instances, &jobs));
     }
 
     /// Draw the models of the columns whose chunks do not carry their own
@@ -450,9 +494,11 @@ impl FarScatter {
         for batch in &self.batches {
             batch.model.impostors();
         }
-        let Some(corners) = &self.corners else {
+        let (Some(corners), Some(instances)) = (&self.corners, &self.instances) else {
             return;
         };
+        // The GPU's cull of this pass, taken once.
+        let culled = self.culled.take();
         // Cards facing the camera, drawn as the ground is (`LEQUAL`: the
         // depth may be drawn already), from both sides.
         let desc = gfx::PipelineDesc {
@@ -470,7 +516,7 @@ impl FarScatter {
         shader.set_uniform_1i("albedoMap", 0);
         shader.set_uniform_1i("normalMap", 1);
         gfx::set_vertex_buffer(0, corners, 0, corner_layout().stride);
-        for batch in &self.batches {
+        for (job, batch) in self.batches.iter().enumerate() {
             let Some(impostor) = batch.model.impostors().get(batch.variant) else {
                 continue;
             };
@@ -480,8 +526,12 @@ impl FarScatter {
             shader.set_uniform_3f("card", impostor.half_width, impostor.bottom, impostor.top);
             gfx::bind_texture(0, albedo, &impostor::SAMPLER);
             gfx::bind_texture(1, normal, &impostor::SAMPLER);
-            gfx::set_vertex_buffer(1, &batch.instances, 0, instance_layout().stride);
-            gfx::draw_instanced(0, 4, 0, batch.count);
+            let stride = instance_layout().stride;
+            if culled.is_some_and(|cull| far_cull::draw(cull, job, 1, stride)) {
+                continue;
+            }
+            gfx::set_vertex_buffer(1, instances, 0, stride);
+            gfx::draw_instanced(0, 4, batch.first, batch.count);
         }
         gfx::unbind_texture(2, gfx::TextureKind::D2);
         gfx::unbind_texture(1, gfx::TextureKind::D2Array);

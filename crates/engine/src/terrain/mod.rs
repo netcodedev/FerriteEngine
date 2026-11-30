@@ -13,6 +13,7 @@ pub const CHUNK_SIZE_FLOAT: f32 = CHUNK_SIZE as f32;
 
 pub mod chunk;
 pub mod columns;
+mod far_cull;
 pub mod far_scatter;
 pub mod generators;
 pub mod hills;
