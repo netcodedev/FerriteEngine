@@ -145,6 +145,7 @@ impl Model {
             tint: self.tint,
             bone_cache: Default::default(),
             pose_revision: next_pose_revision(),
+            skin_id: next_pose_revision(),
             cull_bounds: self.cull_bounds,
             motion: Default::default(),
             tally: crate::core::memory::Tally::new(&crate::core::memory::tally::MODELS),
