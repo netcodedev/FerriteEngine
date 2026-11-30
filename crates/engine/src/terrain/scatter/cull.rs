@@ -22,7 +22,7 @@ use cgmath::{Matrix4, Vector4};
 
 use crate::core::gfx;
 
-use super::pool;
+use super::{hiz, pool};
 
 /// Storage slots of the cull's buffers: above those the renderer's own
 /// shaders use (lights take 3 and 4), so binding them leaves those alone.
@@ -67,10 +67,66 @@ layout(std430, binding = 14) buffer Commands { uint commands[]; };
 layout(std430, binding = 15) readonly buffer Jobs {
     vec4 planes[6];
     // Jobs; the end and the start of their threads (= of their room in
-    // `visible`): a dispatch covers one page's jobs.
+    // `visible`): a dispatch covers one page's jobs. w: the depth
+    // pyramid's levels (0: none, see `hiz`).
     uvec4 counts;
+    // What the pyramid was made for: the view, its size in pixels.
+    mat4 viewProjection;
+    vec4 viewSize;
+    // Each level's width, height and first texel in `pyramid`.
+    uvec4 levels[16];
     Job jobs[];
 };
+layout(std430, binding = 11) readonly buffer Pyramid { float pyramid[]; };
+
+// Whether a sphere at `c` of radius `r` lies wholly behind the depth
+// prepass (`hiz`): its nearest point farther than the farthest depth of
+// every texel it covers. False when it cannot tell (it reaches behind
+// the camera).
+bool hidden(vec3 c, float r) {
+    vec2 lo = vec2(1.0);
+    vec2 hi = vec2(-1.0);
+    float nearest = 1.0;
+    for (int k = 0; k < 8; k++) {
+        vec3 corner = c + r * vec3((k & 1) != 0 ? 1.0 : -1.0, (k & 2) != 0 ? 1.0 : -1.0, (k & 4) != 0 ? 1.0 : -1.0);
+        vec4 p = viewProjection * vec4(corner, 1.0);
+        if (p.w <= 1e-3) {
+            return false;
+        }
+        vec3 n = p.xyz / p.w;
+        lo = min(lo, n.xy);
+        hi = max(hi, n.xy);
+        nearest = min(nearest, n.z * 0.5 + 0.5);
+    }
+    if (nearest <= 0.0) {
+        return false;
+    }
+    // In pixels of the view (row 0 at the bottom, as the depth's).
+    vec2 a = clamp(lo * 0.5 + 0.5, 0.0, 1.0) * viewSize.xy;
+    vec2 b = clamp(hi * 0.5 + 0.5, 0.0, 1.0) * viewSize.xy;
+    // The level whose texels (2^(level+1) pixels) take the rect in about
+    // two by two.
+    float extent = max(b.x - a.x, b.y - a.y);
+    uint level = uint(clamp(ceil(log2(max(extent, 1.0))) - 1.0, 0.0, float(counts.w - 1u)));
+    for (;;) {
+        uvec4 l = levels[level];
+        float texel = exp2(float(level + 1u));
+        uvec2 t0 = min(uvec2(a / texel), l.xy - 1u);
+        uvec2 t1 = min(uvec2(b / texel), l.xy - 1u);
+        if (any(greaterThan(t1 - t0, uvec2(1u))) && level + 1u < counts.w) {
+            level += 1u;
+            continue;
+        }
+        float far = 0.0;
+        for (uint y = t0.y; y <= t1.y; y++) {
+            for (uint x = t0.x; x <= t1.x; x++) {
+                far = max(far, pyramid[l.z + y * l.x + x]);
+            }
+        }
+        // A little room for the depth's rounding (24 bits).
+        return nearest > far + 1.0 / 1048576.0;
+    }
+}
 
 void main() {
     uint t = counts.z + gl_GlobalInvocationID.x;
@@ -105,6 +161,9 @@ void main() {
         if (dot(planes[k].xyz, c) + planes[k].w < -r) {
             return;
         }
+    }
+    if (counts.w > 0u && hidden(c, r)) {
+        return;
     }
     uint command = jobs[lo].run.w;
     uint slot = atomicAdd(commands[command * 5u + 1u], 1u);
@@ -159,6 +218,32 @@ struct GpuJob {
 struct Header {
     planes: [[f32; 4]; 6],
     counts: [u32; 4],
+    view_projection: [[f32; 4]; 4],
+    view_size: [f32; 4],
+    levels: [[u32; 4]; hiz::MAX_LEVELS],
+}
+
+impl Header {
+    /// The planes, and the depth pyramid `hiz` if there is one (`None`:
+    /// the frustum alone).
+    fn new(planes: &[Vector4<f32>; 6], hiz: Option<&hiz::View>) -> Self {
+        let mut header = Header {
+            planes: planes.map(|p| [p.x, p.y, p.z, p.w]),
+            counts: [0; 4],
+            view_projection: [[0.0; 4]; 4],
+            view_size: [0.0; 4],
+            levels: [[0; 4]; hiz::MAX_LEVELS],
+        };
+        if let Some(view) = hiz {
+            header.counts[3] = view.levels.len() as u32;
+            header.view_projection = view.view_projection.into();
+            header.view_size = [view.size[0] as f32, view.size[1] as f32, 0.0, 0.0];
+            for (slot, level) in header.levels.iter_mut().zip(&view.levels) {
+                *slot = [level.width, level.height, level.offset, 0];
+            }
+        }
+        header
+    }
 }
 
 struct Gpu {
@@ -202,9 +287,11 @@ fn create() -> Option<Gpu> {
     })
 }
 
-/// Cull `jobs` for the pass `pass` seen with `view_projection`; what each
-/// job draws, in order. Empty where the GPU cannot (`available`).
-pub(super) fn run(pass: u64, planes: &[Vector4<f32>; 6], jobs: &[Job]) -> Vec<Culled> {
+/// Cull `jobs` for the pass `pass` seen with `view_projection` (whose
+/// planes are `planes`): out of the view, and, in the camera's shading
+/// pass, behind the depth prepass (`hiz`). What each job draws, in order.
+/// Empty where the GPU cannot (`available`).
+pub(super) fn run(pass: u64, view_projection: &Matrix4<f32>, planes: &[Vector4<f32>; 6], jobs: &[Job]) -> Vec<Culled> {
     if jobs.is_empty() || !available() {
         return Vec::new();
     }
@@ -225,10 +312,9 @@ pub(super) fn run(pass: u64, planes: &[Vector4<f32>; 6], jobs: &[Job]) -> Vec<Cu
         // size, threads).
         let mut batches: Vec<(usize, usize, u32)> = Vec::new();
         let mut visible = 0u32;
-        let header = Header {
-            planes: planes.map(|p| [p.x, p.y, p.z, p.w]),
-            counts: [0; 4],
-        };
+        // Binds the pyramid where there is one.
+        let hiz = hiz::bind_for(view_projection);
+        let header = Header::new(planes, hiz.as_ref());
         for &page in &pages {
             // Storage offsets keep to 256 bytes (the largest alignment a
             // device asks).
@@ -316,14 +402,29 @@ fn as_bytes<T: Copy>(values: &[T]) -> &[u8] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// Read back the commands and the first `instances` kept of the last
+    /// cull (ids for `gfx::take_read`).
+    pub(in super::super) fn read_later(instances: usize) -> (u64, u64) {
+        STATE.with(|state| {
+            let state = state.borrow();
+            let gpu = state.gpu.as_ref().unwrap().as_ref().unwrap();
+            (
+                gfx::read_buffer_later(&gpu.commands, 0, COMMAND_BYTES),
+                gfx::read_buffer_later(&gpu.visible, 0, instances * WORDS * 4),
+            )
+        })
+    }
 
     #[test]
     fn jobs_are_laid_out_as_the_shader_reads_them() {
-        // std430: six vec4 planes and a uvec4, then jobs of a mat4 and five
-        // vec4s, each aligned to 16 bytes.
-        assert_eq!(std::mem::size_of::<Header>(), 112);
+        // std430: six vec4 planes, a uvec4, a mat4, a vec4 and 16 uvec4s,
+        // then jobs of a mat4 and five vec4s, each aligned to 16 bytes.
+        assert_eq!(std::mem::size_of::<Header>(), 112 + 64 + 16 + 16 * 16);
+        assert_eq!(std::mem::offset_of!(Header, view_projection), 112);
+        assert_eq!(std::mem::offset_of!(Header, levels), 192);
         assert_eq!(std::mem::size_of::<GpuJob>(), 144);
         assert_eq!(std::mem::offset_of!(GpuJob, run), 112);
         assert_eq!(COMMAND_BYTES, 20);

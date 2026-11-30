@@ -203,8 +203,8 @@ impl State {
     pub(super) fn create_compute_program(&mut self, source: &str, label: &str) -> Result<RawId, String> {
         let reflect = glsl::compute_to_vulkan(source)
             .map_err(|e| format!("compute program ({label}) cannot be made for Vulkan: {e}"))?;
-        if !reflect.samplers.is_empty() || !reflect.accels.is_empty() {
-            return Err(format!("compute program ({label}): samplers and ray queries are not taken (yet)"));
+        if !reflect.accels.is_empty() {
+            return Err(format!("compute program ({label}): ray queries are not taken (yet)"));
         }
         let compiler = self.compiler.as_ref().ok_or("no shader compiler")?;
         let cs = compile_cached(compiler, &reflect.vertex, shaderc::ShaderKind::Compute, "compute", label)?;
@@ -215,7 +215,16 @@ impl State {
             }
         }
         let stages = vk::ShaderStageFlags::COMPUTE;
-        let bindings: Vec<vk::DescriptorSetLayoutBinding> = buffers
+        // The textures it samples (set by unit like a draw's), then its
+        // buffers.
+        let sampler_bindings = reflect.samplers.iter().map(|s| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(s.binding)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(stages)
+        });
+        let bindings: Vec<vk::DescriptorSetLayoutBinding> = sampler_bindings.chain(buffers
             .iter()
             .map(|b| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -227,8 +236,12 @@ impl State {
                     })
                     .descriptor_count(1)
                     .stage_flags(stages)
-            })
+            }))
             .collect();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(b) = bindings.iter().find(|b| !seen.insert(b.binding)) {
+            return Err(format!("compute program ({label}): two descriptors at binding {}", b.binding));
+        }
         if reflect.blocks.len() > MAX_PARAM_BLOCKS {
             return Err(format!("compute program ({label}) has {} params blocks, at most {MAX_PARAM_BLOCKS}", reflect.blocks.len()));
         }
@@ -282,11 +295,17 @@ impl State {
                     label: label.to_owned(),
                     blocks: reflect.blocks.iter().map(|&size| ParamBlock { data: vec![0; size as usize], upload: None }).collect(),
                     params_layout,
-                    units: Vec::new(),
-                    sampler_kinds: Vec::new(),
+                    units: vec![0; reflect.samplers.len()],
+                    sampler_kinds: reflect.samplers.iter().map(|s| convert::sampler_kind(&s.ty)).collect(),
                     buffers,
                     inputs: Vec::new(),
-                    names: reflect.params.iter().enumerate().map(|(i, p)| (p.name.clone(), Err(i))).collect(),
+                    names: reflect
+                        .samplers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| (s.name.clone(), Ok(i)))
+                        .chain(reflect.params.iter().enumerate().map(|(i, p)| (p.name.clone(), Err(i))))
+                        .collect(),
                     reflect,
                     vertex: module,
                     fragment: vk::ShaderModule::null(),

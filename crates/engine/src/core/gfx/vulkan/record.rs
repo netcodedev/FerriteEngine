@@ -258,12 +258,24 @@ impl State {
         }
         self.interrupt_rendering();
         let cmd = self.cmd();
+        // The textures it samples, readable by it.
+        let mut images = std::mem::take(&mut self.scratch_images);
+        self.sampler_bindings(program, &mut images);
+        let list: Vec<_> = images
+            .iter()
+            .map(|i| (i.3, 0..u32::MAX, 0..u32::MAX, vk::ImageLayout::READ_ONLY_OPTIMAL))
+            .collect();
+        if !list.is_empty() {
+            self.transition(cmd, &list);
+        }
         // Draws before may still read what it writes (last frame's
         // instances, the indirect parameters).
         self.global_barrier(cmd);
         unsafe { self.gpu.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, compute) };
         let point = vk::PipelineBindPoint::COMPUTE;
-        if !(self.push_descriptors(program, &[], point) && self.bind_params(program, point)) {
+        let pushed = self.push_descriptors(program, &images, point);
+        self.scratch_images = images;
+        if !(pushed && self.bind_params(program, point)) {
             return;
         }
         unsafe { self.gpu.device.cmd_dispatch(cmd, groups[0], groups[1], groups[2]) };
