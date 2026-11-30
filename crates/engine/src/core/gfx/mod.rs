@@ -120,8 +120,15 @@ pub trait Device {
     /// (Re)build top level structure `tlas` (0: a new one) from
     /// `instances`, now in the frame's commands; returns its id.
     /// With `refit`, `tlas` is updated in place: `instances` are the ones
-    /// it was built from, only their transforms changed.
-    fn build_tlas(&self, _tlas: RawId, _instances: &[TlasInstance], _refit: bool) -> RawId {
+    /// it was built from, only their transforms changed. `gpu`: more
+    /// instances after those, already as the device's instance records
+    /// (`TLAS_RECORD_BYTES` each, written on the GPU, see `TlasGpuInstances`).
+    fn build_tlas(&self, _tlas: RawId, _instances: &[TlasInstance], _gpu: Option<(RawId, u32)>, _refit: bool) -> RawId {
+        0
+    }
+    /// The device address of acceleration structure `accel` (what an
+    /// instance record refers to it by), 0 where there are none.
+    fn accel_address(&self, _accel: RawId) -> u64 {
         0
     }
     /// Bind `accel` (a top level structure) at `slot` for the draws that
@@ -730,6 +737,27 @@ pub struct Tlas {
     instances: Vec<TlasInstance>,
     /// Refits since it was last built anew.
     refits: u32,
+    /// The key and count of the GPU's instances it was built with.
+    gpu_key: Option<(u64, u32)>,
+}
+
+/// Bytes of a device instance record (`VkAccelerationStructureInstanceKHR`):
+/// a 3×4 row-major transform, the custom index (24 bits) and mask (8), the
+/// binding table offset (24) and flags (8), the bottom level structure's
+/// device address (`accel_address`).
+pub const TLAS_RECORD_BYTES: usize = 64;
+
+/// The flags every instance record carries (no triangle facing culls).
+pub const TLAS_RECORD_FLAGS: u32 = 1;
+
+/// Instances of a top level structure written by the GPU (a compute
+/// program) as device records, `TLAS_RECORD_BYTES` each: `count` of them
+/// from the start of `buffer`. `key` stands for what they were made from:
+/// the same key, the same records (then nothing is built again).
+pub struct TlasGpuInstances<'a> {
+    pub buffer: &'a Buffer,
+    pub count: u32,
+    pub key: u64,
 }
 
 /// Refits in a row before a top level structure is built anew: a refit
@@ -738,26 +766,39 @@ const MAX_REFITS: u32 = 30;
 
 impl Tlas {
     pub fn new() -> Self {
-        Tlas { raw: 0, instances: Vec::new(), refits: 0 }
+        Tlas { raw: 0, instances: Vec::new(), refits: 0, gpu_key: None }
     }
 
     /// Bring it up to `instances` now (in the frame's commands, before
     /// what is drawn after): nothing to do when nothing changed, a refit
     /// when only transforms did, else built anew.
     pub fn build(&mut self, instances: &[TlasInstance]) {
-        match self.change(instances) {
+        self.build_with(instances, None);
+    }
+
+    /// `build`, with more instances written on the GPU after `instances`
+    /// (see `TlasGpuInstances`).
+    pub fn build_with(&mut self, instances: &[TlasInstance], gpu: Option<&TlasGpuInstances>) {
+        let key = gpu.map(|g| (g.key, g.count));
+        let mut change = self.change(instances);
+        if key != self.gpu_key {
+            change = Change::Other;
+        }
+        let gpu_raw = gpu.filter(|g| g.count > 0).map(|g| (g.buffer.raw, g.count));
+        match change {
             Change::None => return,
             Change::Moved if self.refits < MAX_REFITS => {
-                self.raw = device().build_tlas(self.raw, instances, true);
+                self.raw = device().build_tlas(self.raw, instances, gpu_raw, true);
                 self.refits += 1;
             }
             _ => {
-                self.raw = device().build_tlas(self.raw, instances, false);
+                self.raw = device().build_tlas(self.raw, instances, gpu_raw, false);
                 self.refits = 0;
             }
         }
         self.instances.clear();
         self.instances.extend_from_slice(instances);
+        self.gpu_key = key;
     }
 
     fn change(&self, instances: &[TlasInstance]) -> Change {
@@ -808,6 +849,12 @@ impl Drop for Tlas {
 /// Bind `tlas` at `slot` for the draws that follow.
 pub fn bind_accel(slot: u32, tlas: &Tlas) {
     device().bind_accel(slot, tlas.raw);
+}
+
+/// The device address of `blas`, for instance records written on the GPU
+/// (see `TlasGpuInstances`); 0 where there are none.
+pub fn accel_address(blas: RawId) -> u64 {
+    device().accel_address(blas)
 }
 
 /// The device address of `buffer` (made with `BufferUsage::RAY_TRACING_INPUT`

@@ -655,9 +655,9 @@ impl ScatterInstances {
         let r = &*self.spec.model;
         let planes = ViewFrustum::planes(view_projection);
         for (variant_idx, variant_gpu) in gpu.variants.iter().enumerate() {
-            if variant_gpu.is_none() {
+            let Some((variant_first, _)) = *variant_gpu else {
                 continue;
-            }
+            };
             let kind = &r.variants[variant_idx];
             let tiers = kind.lods.len();
             if tiers == 0 {
@@ -709,12 +709,18 @@ impl ScatterInstances {
                         .map(|cutout| cutout.wind_scaled(self.spec.wind));
                     let look = raytracing::Look::of(material, Some(24));
                     let frame = self.frame;
-                    raytracing::add_instances(
-                        geometry,
-                        cutout,
-                        &look,
-                        transforms.iter().map(|t| parent_transform * packed::matrix(t, &frame)),
-                    );
+                    let Frame { origin, extent } = frame;
+                    let run = raytracing::PackedRun {
+                        page: gpu.slice.page(),
+                        start: gpu.slice.start() + variant_first + start as u32,
+                        count: count as u32,
+                        parent: *parent_transform,
+                        origin,
+                        extent,
+                    };
+                    raytracing::add_packed_runs(geometry, cutout, &look, &[run], || {
+                        transforms.iter().map(move |t| parent_transform * packed::matrix(t, &frame))
+                    });
                 }
             }
         }

@@ -832,8 +832,12 @@ impl Device for VkDevice {
         self.with(|s| s.create_blas(geometries))
     }
 
-    fn build_tlas(&self, tlas: RawId, instances: &[TlasInstance], refit: bool) -> RawId {
-        self.with(|s| s.build_tlas(tlas, instances, refit))
+    fn build_tlas(&self, tlas: RawId, instances: &[TlasInstance], gpu: Option<(RawId, u32)>, refit: bool) -> RawId {
+        self.with(|s| s.build_tlas(tlas, instances, gpu, refit))
+    }
+
+    fn accel_address(&self, accel: RawId) -> u64 {
+        self.with(|s| s.accel_address(accel))
     }
 
     fn bind_accel(&self, slot: u32, accel: RawId) {

@@ -203,7 +203,9 @@ impl State {
     /// Build top level structure `tlas` (0: a new one) from `instances`;
     /// with `refit`, update it in place (the instances are the same ones
     /// as when it was built, moved).
-    pub(super) fn build_tlas(&mut self, tlas: RawId, instances: &[TlasInstance], refit: bool) -> RawId {
+    /// `gpu`: a buffer holding more instances, as records already, and how
+    /// many: copied in after `instances`.
+    pub(super) fn build_tlas(&mut self, tlas: RawId, instances: &[TlasInstance], gpu: Option<(RawId, u32)>, refit: bool) -> RawId {
         let Some(accel_fn) = self.gpu.accel_fn.clone() else {
             return 0;
         };
@@ -237,8 +239,14 @@ impl State {
         // In host-visible memory of a power of two bytes, so the next frames'
         // instances (their count changes all the time while driving) reuse
         // it from `spare` instead of making ever new sizes.
-        let bytes = (std::mem::size_of::<vk::AccelerationStructureInstanceKHR>() * records.len().max(1))
-            .next_power_of_two();
+        let record = std::mem::size_of::<vk::AccelerationStructureInstanceKHR>();
+        let gpu = gpu.and_then(|(id, count)| {
+            let buf = self.buffers.get(&id)?;
+            let count = count.min((buf.size / record) as u32);
+            (count > 0).then_some((buf.buffer, count))
+        });
+        let gpu_count = gpu.map_or(0, |(_, count)| count);
+        let bytes = (record * (records.len() + gpu_count as usize).max(1)).next_power_of_two();
         let Some((instance_buffer, instance_allocation, ptr)) = self.storage(BufferMemory::Dynamic, bytes) else {
             return tlas;
         };
@@ -263,7 +271,7 @@ impl State {
                     },
                 ),
             })];
-        let count = records.len() as u32;
+        let count = records.len() as u32 + gpu_count;
         let mut info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
             .flags(
@@ -294,6 +302,7 @@ impl State {
                 .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch });
             self.interrupt_rendering();
             let cmd = self.cmd();
+            self.copy_gpu_records(cmd, gpu, instance_buffer, records.len() * record);
             // After the frame before traced through it.
             self.global_barrier(cmd);
             unsafe { accel_fn.cmd_build_acceleration_structures(cmd, &[info], &[&range]) };
@@ -314,6 +323,7 @@ impl State {
         // before what traces rays through it.
         self.interrupt_rendering();
         let cmd = self.cmd();
+        self.copy_gpu_records(cmd, gpu, instance_buffer, records.len() * record);
         self.global_barrier(cmd);
         unsafe { accel_fn.cmd_build_acceleration_structures(cmd, &[info], &[&range]) };
         self.global_barrier(cmd);
@@ -325,6 +335,24 @@ impl State {
         };
         self.accels.insert(id, accel);
         id
+    }
+
+    /// Copy the records the GPU wrote (`gpu`: their buffer and count) into
+    /// a top level build's instances at `offset` bytes, after what wrote
+    /// them (a compute program: its own barrier comes after it).
+    fn copy_gpu_records(&self, cmd: vk::CommandBuffer, gpu: Option<(vk::Buffer, u32)>, instances: vk::Buffer, offset: usize) {
+        let Some((source, count)) = gpu else {
+            return;
+        };
+        let size = (count as usize * std::mem::size_of::<vk::AccelerationStructureInstanceKHR>()) as u64;
+        let region = [vk::BufferCopy::default().src_offset(0).dst_offset(offset as u64).size(size)];
+        self.global_barrier(cmd);
+        unsafe { self.gpu.device.cmd_copy_buffer(cmd, source, instances, &region) };
+    }
+
+    /// The device address of acceleration structure `id` (0: none such).
+    pub(super) fn accel_address(&self, id: RawId) -> u64 {
+        self.accels.get(&id).map_or(0, |a| a.address)
     }
 
     /// Let go of acceleration structure `id` once the GPU is done with it.

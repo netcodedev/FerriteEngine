@@ -769,7 +769,7 @@ impl State {
         let attribute: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0].iter().flat_map(|f| f.to_le_bytes()).collect();
         self.default_attribute = self.create_buffer(BufferUsage::VERTEX, BufferMemory::Static, 16, Some(&attribute));
         if self.gpu.accel_fn.is_some() {
-            self.dummy_tlas = self.build_tlas(0, &[], false);
+            self.dummy_tlas = self.build_tlas(0, &[], None, false);
         }
     }
 

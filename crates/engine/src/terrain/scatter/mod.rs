@@ -36,6 +36,22 @@ mod cull;
 pub mod generate;
 pub mod hiz;
 mod pool;
+
+/// Bind page `page` of the scatter pool as storage buffer `slot`, for a
+/// compute pass reading packed instances (the ray traced scene's records).
+pub(crate) fn bind_pool_page(page: usize, slot: u32) {
+    pool::bind_page_storage(page, slot);
+}
+
+/// How many runs were written into the scatter pool so far: what lies in
+/// it changed when this did.
+pub(crate) fn pool_writes() -> u64 {
+    pool::writes()
+}
+
+#[cfg(test)]
+pub(crate) use pool::Slice as PoolSlice;
+
 #[cfg(test)]
 mod tests;
 
