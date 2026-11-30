@@ -117,6 +117,18 @@ pub trait Device {
     fn create_blas(&self, _geometries: &[BlasGeometry]) -> RawId {
         0
     }
+    /// A bottom level structure of geometries whose vertices change (the
+    /// GPU writes them, in this frame's commands before it): built in the
+    /// frame's commands, after what came before, and updatable.
+    fn create_dynamic_blas(&self, _geometries: &[BlasGeometry]) -> RawId {
+        0
+    }
+    /// Update dynamic structure `blas` in place to its geometries' vertices
+    /// now (the geometries it was made from; only the vertices moved), in
+    /// the frame's commands. False if it could not.
+    fn update_blas(&self, _blas: RawId, _geometries: &[BlasGeometry]) -> bool {
+        false
+    }
     /// (Re)build top level structure `tlas` (0: a new one) from
     /// `instances`, now in the frame's commands; returns its id.
     /// With `refit`, `tlas` is updated in place: `instances` are the ones
@@ -715,6 +727,21 @@ impl Blas {
         (raw != 0).then_some(Blas { raw })
     }
 
+    /// Built from `geometries` whose vertices the GPU writes (in this
+    /// frame, before it), in the frame's commands, and updatable (`update`).
+    pub fn new_dynamic(geometries: &[BlasGeometry]) -> Option<Self> {
+        let raw = device().create_dynamic_blas(geometries);
+        (raw != 0).then_some(Blas { raw })
+    }
+
+    /// Update in place to `geometries`' vertices now (those it was made
+    /// from with `new_dynamic`, moved): a refit, cheaper than building it
+    /// anew but fitting worse the further things moved. False if it could
+    /// not (then make a new one).
+    pub fn update(&self, geometries: &[BlasGeometry]) -> bool {
+        self.raw != 0 && device().update_blas(self.raw, geometries)
+    }
+
     pub fn raw(&self) -> RawId {
         self.raw
     }
@@ -739,6 +766,9 @@ pub struct Tlas {
     refits: u32,
     /// The key and count of the GPU's instances it was built with.
     gpu_key: Option<(u64, u32)>,
+    /// A bottom level structure it refers to was updated in place since
+    /// (`Blas::update`): refit even if its instances are the same.
+    stale: bool,
 }
 
 /// Bytes of a device instance record (`VkAccelerationStructureInstanceKHR`):
@@ -766,7 +796,7 @@ const MAX_REFITS: u32 = 30;
 
 impl Tlas {
     pub fn new() -> Self {
-        Tlas { raw: 0, instances: Vec::new(), refits: 0, gpu_key: None }
+        Tlas { raw: 0, instances: Vec::new(), refits: 0, gpu_key: None, stale: false }
     }
 
     /// Bring it up to `instances` now (in the frame's commands, before
@@ -784,6 +814,10 @@ impl Tlas {
         if key != self.gpu_key {
             change = Change::Other;
         }
+        if change == Change::None && std::mem::take(&mut self.stale) {
+            change = Change::Moved;
+        }
+        self.stale = false;
         let gpu_raw = gpu.filter(|g| g.count > 0).map(|g| (g.buffer.raw, g.count));
         match change {
             Change::None => return,
@@ -817,6 +851,13 @@ impl Tlas {
         } else {
             Change::None
         }
+    }
+
+    /// A bottom level structure its instances refer to was updated in
+    /// place (`Blas::update`): its bounds may have changed, so the next
+    /// `build` refits this one even if the instances are the same.
+    pub fn mark_stale(&mut self) {
+        self.stale = true;
     }
 
     /// Built at least once.

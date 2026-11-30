@@ -113,6 +113,27 @@ impl State {
     }
 
     pub(super) fn create_blas(&mut self, geometries: &[BlasGeometry]) -> RawId {
+        self.build_blas(geometries, false, None)
+    }
+
+    /// A bottom level structure whose vertices change (written by the GPU
+    /// in this frame, a compute program skinning them): built in the
+    /// frame's commands where it is asked, and updatable (`update_blas`).
+    pub(super) fn create_dynamic_blas(&mut self, geometries: &[BlasGeometry]) -> RawId {
+        self.build_blas(geometries, true, None)
+    }
+
+    /// Update dynamic structure `id` in place to its geometries' vertices
+    /// now (the same geometries it was made from, moved), in the frame's
+    /// commands. False if it could not (then make a new one).
+    pub(super) fn update_blas(&mut self, id: RawId, geometries: &[BlasGeometry]) -> bool {
+        self.accels.contains_key(&id) && self.build_blas(geometries, true, Some(id)) == id
+    }
+
+    /// Build a bottom level structure of `geometries`: static ones in the
+    /// upload commands, `dynamic` ones (updatable) in the frame's, and with
+    /// `update` that one in place.
+    fn build_blas(&mut self, geometries: &[BlasGeometry], dynamic: bool, update: Option<RawId>) -> RawId {
         let Some(accel_fn) = self.gpu.accel_fn.clone() else {
             return 0;
         };
@@ -167,9 +188,15 @@ impl State {
         if built.is_empty() {
             return 0;
         }
+        let flags = if dynamic {
+            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
+                | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE
+        } else {
+            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+        };
         let mut info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+            .flags(flags)
             .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
             .geometries(&built);
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
@@ -181,6 +208,27 @@ impl State {
                 &mut sizes,
             );
         }
+        if let Some(id) = update {
+            let Some(handle) = self.accels.get(&id).map(|a| a.handle) else {
+                return 0;
+            };
+            let Some(scratch) = self.scratch(sizes.update_scratch_size) else {
+                return 0;
+            };
+            let info = info
+                .mode(vk::BuildAccelerationStructureModeKHR::UPDATE)
+                .src_acceleration_structure(handle)
+                .dst_acceleration_structure(handle)
+                .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch });
+            self.interrupt_rendering();
+            let cmd = self.cmd();
+            // After what wrote the vertices, and the frame before traced
+            // through it.
+            self.global_barrier(cmd);
+            unsafe { accel_fn.cmd_build_acceleration_structures(cmd, &[info], &[&ranges]) };
+            self.global_barrier(cmd);
+            return id;
+        }
         let Some((accel, scratch)) =
             self.make_accel(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, &sizes)
         else {
@@ -191,6 +239,17 @@ impl State {
                 device_address: scratch,
             },
         );
+        if dynamic {
+            self.interrupt_rendering();
+            let cmd = self.cmd();
+            // After what wrote the vertices this frame.
+            self.global_barrier(cmd);
+            unsafe { accel_fn.cmd_build_acceleration_structures(cmd, &[info], &[&ranges]) };
+            self.global_barrier(cmd);
+            let id = self.id();
+            self.accels.insert(id, accel);
+            return id;
+        }
         let upload = self.upload_cmd();
         // After the copies that filled the meshes' buffers.
         self.global_barrier(upload);
