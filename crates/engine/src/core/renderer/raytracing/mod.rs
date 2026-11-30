@@ -38,10 +38,12 @@ mod denoise;
 mod gpu_instances;
 mod ground;
 mod lamps;
+mod skin;
 
 use super::{shader::Shader, taa, texture::Texture};
 pub use ground::{baking_ground, GroundMapPlaces};
 pub use gpu_instances::PackedRun;
+pub use skin::{source_vertex as skin_source_vertex, SOURCE_WORDS as SKIN_SOURCE_WORDS};
 pub use lamps::RT_LIGHT_SHADOW_UNIT;
 use crate::core::gfx::{
     self, BlasGeometry, Format, SamplerDesc, TextureDesc, TextureKind, TlasInstance,
@@ -539,6 +541,7 @@ pub fn end_collect() -> Vec<TlasInstance> {
     let frame = FRAME.with(Cell::get);
     CACHE.with(|c| c.borrow_mut().sweep(frame));
     SKINNED.with(|s| s.borrow_mut().retain(|_, skinned| frame - skinned.used <= KEEP_SKINNED_FRAMES));
+    skin::sweep(frame, KEEP_FRAMES);
     INSTANCES.with(|i| std::mem::take(&mut *i.borrow_mut()))
 }
 
@@ -549,6 +552,7 @@ pub fn memory_report(report: &mut crate::core::memory::Report) {
     use crate::core::memory::vec_bytes;
     report.add("rays", "mesh structures cached (BLAS)", cached_meshes(), 0);
     report.add("rays", "skinned meshes posed", SKINNED.with(|s| s.borrow().len()), 0);
+    report.add("rays", "skinned meshes posed on the GPU", skin::count(), 0);
     report.add("rays", "instances this frame", INSTANCES.with(|i| i.borrow().len()), INSTANCES.with(|i| vec_bytes(&i.borrow())));
     report.add("rays", "scatter instances written on the GPU", gpu_instances::count(), 0);
 }
@@ -684,6 +688,50 @@ pub fn add_skinned(
     let geometry = SKINNED.with(|s| s.borrow().get(&key).map(|s| s.geometry));
     let look = Look { uv_offset: None, albedo: None, ..*look };
     let custom = geometry.map_or(NO_RECORD, |geometry| SURFACES.with(|c| c.borrow_mut().record(&geometry, None, &look)));
+    let columns: [[f32; 4]; 4] = (*transform).into();
+    INSTANCES.with(|instances| {
+        instances.borrow_mut().push(TlasInstance {
+            transform: TlasInstance::rows(&columns),
+            blas,
+            mask: mask(opaque),
+            custom,
+        })
+    });
+}
+
+/// Whether skinned meshes are posed on the GPU for the ray traced scene
+/// (`add_skinned_on_gpu`); else `add_skinned` takes them.
+pub fn skins_on_gpu() -> bool {
+    skin::available()
+}
+
+/// A skinned mesh placed at `transform`, posed on the GPU (see `skin`):
+/// `key` names the mesh (a model's and the mesh's index), `pose` its pose
+/// (a model's pose revision); `source` its vertices (see
+/// `skin_source_vertex`), asked for only the first time, posed by `bones`
+/// (as uploaded for drawing). `indices` and `count` as for `BlasGeometry`.
+/// The vertices are posed, and the structure refit, only for a new pose.
+#[allow(clippy::too_many_arguments)]
+pub fn add_skinned_on_gpu(
+    key: (u64, usize),
+    pose: u64,
+    source: impl FnOnce() -> Vec<[u32; skin::SOURCE_WORDS]>,
+    bones: &[Matrix4<f32>],
+    indices: Option<gfx::RawId>,
+    count: u32,
+    opaque: bool,
+    look: &Look,
+    transform: &Matrix4<f32>,
+) {
+    if !collecting() || count < 3 {
+        return;
+    }
+    let frame = FRAME.with(Cell::get);
+    let Some((blas, geometry)) = skin::posed(key, pose, frame, source, bones, indices, count, opaque) else {
+        return;
+    };
+    let look = Look { uv_offset: None, albedo: None, ..*look };
+    let custom = SURFACES.with(|c| c.borrow_mut().record(&geometry, None, &look));
     let columns: [[f32; 4]; 4] = (*transform).into();
     INSTANCES.with(|instances| {
         instances.borrow_mut().push(TlasInstance {
@@ -967,6 +1015,9 @@ impl RayTracedShadows {
         }
         self.cutouts.replace(&bytes);
         self.instance_count += gpu_instances::count();
+        if skin::take_refit() {
+            self.tlas.mark_stale();
+        }
         let tlas = &mut self.tlas;
         gpu_instances::write(|gpu| tlas.build_with(instances, gpu));
     }

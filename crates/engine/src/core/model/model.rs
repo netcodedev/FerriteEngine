@@ -115,6 +115,7 @@ impl Model {
             tint: None,
             bone_cache: Default::default(),
             pose_revision: next_pose_revision(),
+            skin_id: next_pose_revision(),
             cull_bounds: None,
             motion: Default::default(),
             tally: crate::core::memory::Tally::new(&crate::core::memory::tally::MODELS),
@@ -636,6 +637,20 @@ impl Model {
                     continue;
                 };
                 let bones = self.bones(index, mesh, false);
+                if raytracing::skins_on_gpu() {
+                    raytracing::add_skinned_on_gpu(
+                        (self.skin_id, index),
+                        self.pose_revision,
+                        || skin_source(&mesh.vertices),
+                        &bones,
+                        indices,
+                        geometry.count,
+                        opaque,
+                        &raytracing::Look::of(material, None),
+                        model,
+                    );
+                    continue;
+                }
                 raytracing::add_skinned(
                     (self.pose_revision, index),
                     || skin_positions(&mesh.vertices, &bones),
@@ -941,6 +956,21 @@ mod tests {
         assert_eq!(ray_triangle(Point3::new(3.0, 0.0, 5.0), down, a, b, c), None);
         assert_eq!(ray_triangle(Point3::new(0.0, 0.0, -5.0), down, a, b, c), None);
     }
+}
+
+/// `vertices` as the GPU poses them for the ray traced scene
+/// (`raytracing::skin`).
+fn skin_source(vertices: &[ModelMeshVertex]) -> Vec<[u32; raytracing::SKIN_SOURCE_WORDS]> {
+    vertices
+        .iter()
+        .map(|v| {
+            raytracing::skin_source_vertex(
+                [v.position.0, v.position.1, v.position.2],
+                [v.bone_ids.0, v.bone_ids.1, v.bone_ids.2, v.bone_ids.3],
+                [v.bone_weights.0, v.bone_weights.1, v.bone_weights.2, v.bone_weights.3],
+            )
+        })
+        .collect()
 }
 
 /// The positions of `vertices` posed by `bones`, as `model/vertex.glsl`

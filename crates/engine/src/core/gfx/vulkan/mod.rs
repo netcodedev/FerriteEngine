@@ -832,6 +832,14 @@ impl Device for VkDevice {
         self.with(|s| s.create_blas(geometries))
     }
 
+    fn create_dynamic_blas(&self, geometries: &[BlasGeometry]) -> RawId {
+        self.with(|s| s.create_dynamic_blas(geometries))
+    }
+
+    fn update_blas(&self, blas: RawId, geometries: &[BlasGeometry]) -> bool {
+        self.with(|s| s.update_blas(blas, geometries))
+    }
+
     fn build_tlas(&self, tlas: RawId, instances: &[TlasInstance], gpu: Option<(RawId, u32)>, refit: bool) -> RawId {
         self.with(|s| s.build_tlas(tlas, instances, gpu, refit))
     }
