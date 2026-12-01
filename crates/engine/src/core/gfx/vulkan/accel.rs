@@ -32,6 +32,37 @@ const SCRATCH_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
         | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
 );
 
+/// A static bottom level structure to build with the frame's others
+/// (`flush_blas_builds`).
+pub(super) struct PendingBlas {
+    geometries: Vec<vk::AccelerationStructureGeometryKHR<'static>>,
+    ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
+    flags: vk::BuildAccelerationStructureFlagsKHR,
+    dst: vk::AccelerationStructureKHR,
+    scratch: u64,
+}
+
+/// First size of a frame's scratch memory (it doubles when outgrown).
+const SCRATCH_ARENA: u64 = 32 << 20;
+
+/// A frame slot's scratch memory for acceleration structure builds.
+pub(super) struct ScratchArena {
+    buffer: vk::Buffer,
+    allocation: Allocation,
+    /// Device address of its first usable (aligned) byte.
+    address: u64,
+    /// Usable bytes from `address`.
+    size: u64,
+    used: u64,
+}
+
+impl ScratchArena {
+    /// Free for the frame slot's next commands.
+    pub(super) fn reset(&mut self) {
+        self.used = 0;
+    }
+}
+
 impl State {
     pub(super) fn buffer_address(&self, buffer: vk::Buffer) -> u64 {
         unsafe {
@@ -41,20 +72,41 @@ impl State {
         }
     }
 
-    /// The address of `size` bytes of scratch memory for a build, retired
-    /// with this frame (done with once the build ran).
+    /// The address of `size` bytes of scratch memory for a build, from
+    /// this frame's scratch memory (free again once the frame's commands
+    /// ran). One buffer per frame slot, handed out front to back, instead
+    /// of a buffer per build: thousands of builds while a city streams in
+    /// left as many holes in the allocator, whose search for room grew
+    /// with them.
     fn scratch(&mut self, size: u64) -> Option<u64> {
-        let align = self.gpu.scratch_alignment;
-        let scratch_size = size + align;
-        let (scratch, scratch_allocation) = self.raw_buffer(
-            scratch_size,
-            SCRATCH_USAGE,
-            MemoryLocation::GpuOnly,
-            "acceleration structure scratch",
-        )?;
-        let scratch_address = self.buffer_address(scratch).next_multiple_of(align);
-        self.retire(Retired::Buffer(scratch, scratch_allocation, scratch_size as usize));
-        Some(scratch_address)
+        let align = self.gpu.scratch_alignment.max(1);
+        let frame = self.frame;
+        if let Some(arena) = self.frames[frame].scratch.as_mut() {
+            let offset = arena.used.next_multiple_of(align);
+            if offset + size <= arena.size {
+                arena.used = offset + size;
+                return Some(arena.address + offset);
+            }
+        }
+        // Outgrown: a bigger one (the old one is retired with what this
+        // frame recorded using it).
+        let old = self.frames[frame].scratch.take();
+        let arena_size = old
+            .as_ref()
+            .map_or(SCRATCH_ARENA, |a| a.size * 2)
+            .max((size + align).next_power_of_two());
+        if let Some(old) = old {
+            self.retire(Retired::Buffer(old.buffer, old.allocation, old.size as usize));
+        }
+        let (buffer, allocation) =
+            self.raw_buffer(arena_size, SCRATCH_USAGE, MemoryLocation::GpuOnly, "acceleration structure scratch")?;
+        // Addresses are aligned from the buffer's own (only its start may
+        // not be).
+        let address = self.buffer_address(buffer).next_multiple_of(align);
+        let start = address - self.buffer_address(buffer);
+        let usable = arena_size - start;
+        self.frames[frame].scratch = Some(ScratchArena { buffer, allocation, address, size: usable, used: size });
+        Some(address)
     }
 
     /// A structure of `ty` big enough for `sizes`, and scratch memory to
@@ -250,13 +302,52 @@ impl State {
             self.accels.insert(id, accel);
             return id;
         }
-        let upload = self.upload_cmd();
-        // After the copies that filled the meshes' buffers.
-        self.global_barrier(upload);
-        unsafe { accel_fn.cmd_build_acceleration_structures(upload, &[info], &[&ranges]) };
+        // Built with the frame's other new structures in one go, at the
+        // end of the upload commands (after the copies that filled the
+        // meshes' buffers): a barrier and a build each cost the GPU ~0.2 ms
+        // apiece while a city streamed in (see `flush_blas_builds`).
+        let geometries: Vec<vk::AccelerationStructureGeometryKHR<'static>> =
+            built.into_iter().map(|g| vk::AccelerationStructureGeometryKHR { _marker: std::marker::PhantomData, ..g }).collect();
+        self.pending_blas.push(PendingBlas { geometries, ranges, flags, dst: accel.handle, scratch });
         let id = self.id();
         self.accels.insert(id, accel);
         id
+    }
+
+    /// Record the static bottom level structures asked for since the last
+    /// time, in the upload commands: one barrier after the uploads, then
+    /// all builds in one command (their scratch memory does not overlap).
+    pub(super) fn flush_blas_builds(&mut self) {
+        if self.pending_blas.is_empty() {
+            return;
+        }
+        let Some(accel_fn) = self.gpu.accel_fn.clone() else {
+            self.pending_blas.clear();
+            return;
+        };
+        let pending = std::mem::take(&mut self.pending_blas);
+        let infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR> = pending
+            .iter()
+            .map(|p| {
+                vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                    .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+                    .flags(p.flags)
+                    .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+                    .geometries(&p.geometries)
+                    .dst_acceleration_structure(p.dst)
+                    .scratch_data(vk::DeviceOrHostAddressKHR { device_address: p.scratch })
+            })
+            .collect();
+        let ranges: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> = pending.iter().map(|p| p.ranges.as_slice()).collect();
+        let upload = self.upload_cmd();
+        self.global_barrier(upload);
+        unsafe { accel_fn.cmd_build_acceleration_structures(upload, &infos, &ranges) };
+        drop(infos);
+        drop(ranges);
+        // Keep the lists' room for the next frame.
+        let mut pending = pending;
+        pending.clear();
+        self.pending_blas = pending;
     }
 
     /// Build top level structure `tlas` (0: a new one) from `instances`;

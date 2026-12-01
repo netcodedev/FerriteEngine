@@ -98,6 +98,8 @@ struct Frame {
     arena: Vec<Chunk>,
     /// Uniform params uploaded this frame (see `params_alloc`).
     params: Option<Chunk>,
+    /// Scratch memory of acceleration structure builds (see `scratch`).
+    scratch: Option<accel::ScratchArena>,
 }
 
 struct Buf {
@@ -331,6 +333,9 @@ struct State {
     /// Acceleration structures (ray tracing), and which top level one is
     /// bound at each slot.
     accels: FxHashMap<RawId, accel::Accel>,
+    /// Static bottom level structures to build at the end of the upload
+    /// commands (see `flush_blas_builds`).
+    pending_blas: Vec<accel::PendingBlas>,
     bound_accels: FxHashMap<u32, RawId>,
 }
 
@@ -464,6 +469,7 @@ impl State {
     /// `wait` and signalling `signal` (when not null).
     fn submit(&mut self, wait: vk::Semaphore, signal: vk::Semaphore) {
         self.interrupt_rendering();
+        self.flush_blas_builds();
         let upload = self.upload_cmd();
         self.global_barrier(upload);
         let frame = &mut self.frames[self.frame];
@@ -510,6 +516,9 @@ impl State {
         }
         if let Some(params) = frame.params.as_mut() {
             params.used = 0;
+        }
+        if let Some(scratch) = frame.scratch.as_mut() {
+            scratch.reset();
         }
         // Keep the first chunks (the usual size); drop extra large ones.
         let mut keep = Vec::new();
@@ -604,6 +613,7 @@ pub(super) fn create(
                 serial: 0,
                 arena: Vec::new(),
                 params: None,
+                scratch: None,
             });
         }
     }
@@ -700,6 +710,7 @@ pub(super) fn create(
         readbacks: FxHashMap::default(),
         params_pool,
         accels: FxHashMap::default(),
+        pending_blas: Vec::new(),
         bound_accels: FxHashMap::default(),
     };
     state.begin_commands();

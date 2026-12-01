@@ -5,6 +5,9 @@
 //! with an opacity map), drawn by the scene's real passes on the real
 //! device, ray traced shadows, lamps and AO on where the device can.
 //!
+//! `CITY_BENCH_STREAM=n` adds n houses a frame instead (as while flying
+//! over a city) and also prints the time making them took.
+//!
 //! `cargo run --release -p ferrite --example city_bench -- [houses] [parts]
 //! [materials] [frames]` (defaults 530 10 24 300). Needs a display: the
 //! window is made hidden and never shown. Prints the scene's render time
@@ -102,6 +105,9 @@ fn main() {
         }
     }
     ferrite::core::window::set_vsync(false);
+    ferrite::core::renderer::profiler::set_enabled(true);
+    let mut gpu_sums = Vec::<f64>::new();
+    let mut gpu_frames = 0usize;
     let knobs = graphics::engine();
     eprintln!(
         "backend {:?}, rt shadows {}, rt lamps {}, ao {:?}",
@@ -156,49 +162,70 @@ fn main() {
     // Houses on a grid of 24 m lots around the camera, each its own model of
     // `parts` meshes (a part per material slot: walls, roof, trims...).
     let side = (houses as f32).sqrt().ceil() as i32;
-    let started = std::time::Instant::now();
-    let mut built = 0;
-    for gx in 0..side {
-        for gz in 0..side {
-            if built == houses {
-                break;
+    let lots: Vec<(u32, Point3<f32>)> = (0..houses)
+        .map(|k| {
+            let (gx, gz) = (k as i32 / side, k as i32 % side);
+            (k as u32, Point3::new((gx - side / 2) as f32 * 24.0 + 6.0, 0.0, (gz - side / 2) as f32 * 24.0 + 6.0))
+        })
+        .collect();
+    let house = |k: u32, at: Point3<f32>| -> Entity {
+        let mut meshes: Vec<(String, MeshPart)> = Vec::new();
+        for p in 0..parts {
+            let mut part = MeshPart::default();
+            // A few boxes per part (storeys, sills, ...).
+            for b in 0..12 {
+                let y = b as f32 * 0.9 + p as f32 * 0.3;
+                let x = ((k as usize + p * 7 + b * 3) % 9) as f32;
+                cuboid(&mut part, Vector3::new(x, y, 0.0), Vector3::new(x + 3.0 + p as f32 * 0.2, y + 0.8, 8.0 - (b % 4) as f32));
             }
-            let k = built as u32;
-            built += 1;
-            let mut meshes: Vec<(String, MeshPart)> = Vec::new();
-            for p in 0..parts {
-                let mut part = MeshPart::default();
-                // A few boxes per part (storeys, sills, ...).
-                for b in 0..12 {
-                    let y = b as f32 * 0.9 + p as f32 * 0.3;
-                    let x = ((k as usize + p * 7 + b * 3) % 9) as f32;
-                    cuboid(&mut part, Vector3::new(x, y, 0.0), Vector3::new(x + 3.0 + p as f32 * 0.2, y + 0.8, 8.0 - (b % 4) as f32));
-                }
-                meshes.push((format!("part{p}"), part));
-            }
-            let named: Vec<(&str, &MeshPart)> = meshes.iter().map(|(n, p)| (n.as_str(), p)).collect();
-            let mut model = ferrite::core::model::generated::build_model(&named).expect("model");
-            for i in 0..model.material_count() {
-                let m = (k as usize * 5 + i * 3) % material_count;
-                model.set_material(i, materials[m].clone());
-            }
-            let mut entity = Entity::new(&format!("house {k}"));
-            entity.set_local_position(Point3::new((gx - side / 2) as f32 * 24.0 + 6.0, 0.0, (gz - side / 2) as f32 * 24.0 + 6.0));
-            entity.add_component(Houses(vec![model]));
-            scene.add_entity(entity);
+            meshes.push((format!("part{p}"), part));
         }
+        let named: Vec<(&str, &MeshPart)> = meshes.iter().map(|(n, p)| (n.as_str(), p)).collect();
+        let mut model = ferrite::core::model::generated::build_model(&named).expect("model");
+        for i in 0..model.material_count() {
+            let m = (k as usize * 5 + i * 3) % material_count;
+            model.set_material(i, materials[m].clone());
+        }
+        let mut entity = Entity::new(&format!("house {k}"));
+        entity.set_local_position(at);
+        entity.add_component(Houses(vec![model]));
+        entity
+    };
+    // `CITY_BENCH_STREAM=n`: n houses made and added each frame (as while
+    // flying over a city), from the first frame on; else all before.
+    let stream: usize = std::env::var("CITY_BENCH_STREAM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut pending = lots.into_iter();
+    if stream == 0 {
+        let started = std::time::Instant::now();
+        for (k, at) in pending.by_ref() {
+            scene.add_entity(house(k, at));
+        }
+        eprintln!("{houses} houses x {parts} parts, {material_count} materials, built in {:.1} s", started.elapsed().as_secs_f64());
     }
-    eprintln!("{houses} houses x {parts} parts, {material_count} materials, built in {:.1} s", started.elapsed().as_secs_f64());
-
+    let mut build_ms = Vec::new();
+    // begin_frame + end_frame: waiting for the GPU (and presenting).
+    let mut wait_ms = Vec::new();
     let mut render_ms = Vec::new();
     let mut frame_ms = Vec::new();
-    let warmup = 30;
+    let warmup = if stream > 0 { 0 } else { 30 };
     for frame in 0..frames + warmup {
         use ferrite::core::gfx;
         let frame_start = std::time::Instant::now();
         gfx::begin_frame();
+        let begin = frame_start.elapsed();
         gfx::begin_window_pass(gfx::Load::Color([0.0, 0.0, 0.0, 1.0]), gfx::Load::Depth(1.0));
         window.handle_events(|_, _, _| {});
+        if stream > 0 {
+            let started = std::time::Instant::now();
+            let mut made = 0;
+            for (k, at) in pending.by_ref().take(stream) {
+                scene.add_entity(house(k, at));
+                made += 1;
+            }
+            if made > 0 {
+                build_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
         scene.update(1.0 / 60.0);
         let render_start = std::time::Instant::now();
         scene.render(&window);
@@ -214,11 +241,21 @@ fn main() {
             }
         }
         gfx::collect_garbage();
+        let end_start = std::time::Instant::now();
         gfx::end_frame();
+        let end = end_start.elapsed();
         window.swap_buffers();
         if frame >= warmup {
             render_ms.push(render.as_secs_f64() * 1000.0);
             frame_ms.push(frame_start.elapsed().as_secs_f64() * 1000.0);
+            wait_ms.push((begin + end).as_secs_f64() * 1000.0);
+            if let Some(passes) = ferrite::core::renderer::profiler::pass_ms() {
+                gpu_sums.resize(passes.len(), 0.0);
+                for (sum, ms) in gpu_sums.iter_mut().zip(passes) {
+                    *sum += ms as f64;
+                }
+                gpu_frames += 1;
+            }
         }
     }
     let stats = |v: &mut Vec<f64>| {
@@ -228,9 +265,25 @@ fn main() {
     };
     let (rm, ra, r95) = stats(&mut render_ms);
     let (fm, fa, f95) = stats(&mut frame_ms);
+    if gpu_frames > 0 {
+        let passes: Vec<String> = gpu_sums
+            .iter()
+            .enumerate()
+            .filter(|(_, sum)| **sum / gpu_frames as f64 > 0.05)
+            .map(|(i, sum)| format!("{} {:.2}", ferrite::core::renderer::profiler::Pass::ALL[i].label(), sum / gpu_frames as f64))
+            .collect();
+        println!("GPU ms by pass (mean): {}", passes.join(", "));
+    }
     let models = ferrite::core::view_frustum::ViewFrustum::counts()[2];
-    println!("scene.render ms: median {rm:.3} mean {ra:.3} p95 {r95:.3}");
+    let worst = render_ms.last().copied().unwrap_or(0.0);
+    println!("scene.render ms: median {rm:.3} mean {ra:.3} p95 {r95:.3} max {worst:.3}");
+    if !build_ms.is_empty() {
+        let (bm, ba, b95) = stats(&mut build_ms);
+        println!("houses made per frame ({stream}) ms: median {bm:.3} mean {ba:.3} p95 {b95:.3}");
+    }
     println!("frame ms:        median {fm:.3} mean {fa:.3} p95 {f95:.3}");
+    let (wm, wa, w95) = stats(&mut wait_ms);
+    println!("begin+end frame (GPU wait, submit) ms: median {wm:.3} mean {wa:.3} p95 {w95:.3}");
     println!(
         "models drawn {} of {}; ray traced meshes cached {}",
         models.drawn,
