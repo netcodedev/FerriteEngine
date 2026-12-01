@@ -222,7 +222,7 @@ impl State {
         let id = self.id();
         self.buffers.insert(
             id,
-            Buf { buffer, allocation: Some(allocation), size, memory, ptr, high_water: 0, used: 0 },
+            Buf { buffer, allocation: Some(allocation), size, memory, ptr, high_water: 0, used: 0, address: 0 },
         );
         if let Some(data) = data {
             self.write_buffer(id, 0, data, false);
@@ -264,6 +264,7 @@ impl State {
             buf.ptr = nptr;
             buf.high_water = 0;
             buf.used = 0;
+            buf.address = 0;
             if !orphan {
                 match memory {
                     BufferMemory::Dynamic => unsafe { std::ptr::copy_nonoverlapping(old.2, nptr, size) },
@@ -299,7 +300,7 @@ impl State {
         };
         let buf = self.buffers.get_mut(&id).expect("looked up above");
         let old = (buf.buffer, buf.allocation.take(), buf.size);
-        *buf = Buf { buffer: nb, allocation: Some(na), size, memory, ptr: nptr, high_water: 0, used: 0 };
+        *buf = Buf { buffer: nb, allocation: Some(na), size, memory, ptr: nptr, high_water: 0, used: 0, address: 0 };
         if let Some(a) = old.1 {
             self.retire(Retired::Buffer(old.0, a, old.2));
         }

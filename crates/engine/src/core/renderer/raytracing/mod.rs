@@ -46,7 +46,9 @@ pub use gpu_instances::PackedRun;
 pub use skin::{source_vertex as skin_source_vertex, SOURCE_WORDS as SKIN_SOURCE_WORDS};
 pub use lamps::RT_LIGHT_SHADOW_UNIT;
 use crate::core::gfx::{
-    self, BlasGeometry, Format, SamplerDesc, TextureDesc, TextureKind, TlasInstance,
+    self,
+    fx::FxHashMap,
+    BlasGeometry, Format, SamplerDesc, TextureDesc, TextureKind, TlasInstance,
 };
 
 /// Texture unit the lit shaders read the shadows from.
@@ -241,12 +243,12 @@ pub enum RayVisibility {
 /// of the light through like leaves still loading, and the shadow under
 /// the pickup looked as if cast by something half transparent.
 pub fn ray_visibility(material: &crate::core::material::Material) -> RayVisibility {
-    use crate::core::material::{standard::params, AlphaMode};
+    use crate::core::material::AlphaMode;
     match material.alpha {
         AlphaMode::Opaque => RayVisibility::Opaque,
         AlphaMode::Cutout(_) if material.opacity_texture().is_some() => RayVisibility::Tested,
         AlphaMode::Cutout(cutoff) => {
-            let alpha = material.number(params::BASE_COLOR).map_or(1.0, |c| c[3]);
+            let alpha = material.number_at(material.graph().look_params.base_color).map_or(1.0, |c| c[3]);
             if alpha >= cutoff {
                 RayVisibility::Opaque
             } else {
@@ -296,16 +298,18 @@ impl<'a> Look<'a> {
     /// graphs with the same names alike), its UV at byte `uv_offset` of
     /// each vertex (`None`: the colour alone).
     pub fn of(material: Option<&'a crate::core::material::Material>, uv_offset: Option<u32>) -> Self {
-        use crate::core::material::standard::params;
         let Some(material) = material else {
             return Look { uv_offset, ..Look::PLAIN };
         };
-        let base_color = material.number(params::BASE_COLOR).unwrap_or([1.0; 4]);
-        let strength = material.number(params::EMISSIVE_STRENGTH).map_or(1.0, |v| v[0]);
-        let emissive = material.number(params::EMISSIVE).map_or([0.0; 3], |e| [e[0] * strength, e[1] * strength, e[2] * strength]);
-        let scale = material.number(params::UV_SCALE).unwrap_or([1.0; 4]);
-        let offset = material.number(params::UV_OFFSET).unwrap_or([0.0; 4]);
-        let albedo = material.texture(params::BASE_COLOR_MAP);
+        // By the indices the graph worked out once (no lookups by name
+        // for every collected mesh).
+        let at = material.graph().look_params;
+        let base_color = material.number_at(at.base_color).unwrap_or([1.0; 4]);
+        let strength = material.number_at(at.emissive_strength).map_or(1.0, |v| v[0]);
+        let emissive = material.number_at(at.emissive).map_or([0.0; 3], |e| [e[0] * strength, e[1] * strength, e[2] * strength]);
+        let scale = material.number_at(at.uv_scale).unwrap_or([1.0; 4]);
+        let offset = material.number_at(at.uv_offset).unwrap_or([0.0; 4]);
+        let albedo = material.texture_at(at.base_color_map);
         // A texture the rays cannot place (no UV): about its average.
         let base_color = match (albedo, uv_offset) {
             (Some(_), None) => base_color.map(|c| c * 0.5),
@@ -349,7 +353,7 @@ type SurfaceRecord = [u32; 26];
 /// to textures.
 struct Surfaces {
     records: Vec<SurfaceRecord>,
-    by_key: HashMap<SurfaceRecord, u32>,
+    by_key: FxHashMap<SurfaceRecord, u32>,
     /// Which layer of the opacity atlas holds which texture. Like the
     /// atlases, shared by every scene: a scene made later (the editor's
     /// after play mode) finds the layers drawn already.
@@ -365,7 +369,7 @@ struct Surfaces {
 /// the frame each was last used in. When all are given out, the one unused
 /// the longest (`KEEP_FRAMES` at least) goes to the next texture.
 struct AtlasLayers {
-    by_texture: HashMap<(gfx::RawId, u32), (u32, u64)>,
+    by_texture: FxHashMap<(gfx::RawId, u32), (u32, u64)>,
     capacity: u32,
 }
 
@@ -373,7 +377,7 @@ impl Default for Surfaces {
     fn default() -> Self {
         Self {
             records: Vec::new(),
-            by_key: HashMap::new(),
+            by_key: FxHashMap::default(),
             layers: AtlasLayers::default(),
             pending: Vec::new(),
             albedo_layers: AtlasLayers::with_capacity(ALBEDO_LAYERS),
@@ -384,13 +388,13 @@ impl Default for Surfaces {
 
 impl Default for AtlasLayers {
     fn default() -> Self {
-        Self { by_texture: HashMap::new(), capacity: ATLAS_LAYERS }
+        Self { by_texture: FxHashMap::default(), capacity: ATLAS_LAYERS }
     }
 }
 
 impl AtlasLayers {
     fn with_capacity(capacity: u32) -> Self {
-        Self { by_texture: HashMap::new(), capacity }
+        Self { by_texture: FxHashMap::default(), capacity }
     }
 
     /// The layer of `key` in `frame`, and whether it was just given (its
@@ -505,22 +509,22 @@ impl Surfaces {
     }
 }
 
-/// Bottom level structures by the meshes they were built from.
+/// Bottom level structures by the mesh they were built from (hashed
+/// with Fx: thousands are looked up every frame).
 #[derive(Default)]
 struct BlasCache {
-    built: HashMap<Vec<BlasGeometry>, (Rc<gfx::Blas>, u64)>,
+    built: FxHashMap<BlasGeometry, (Rc<gfx::Blas>, u64)>,
 }
 
 impl BlasCache {
-    fn get(&mut self, geometries: &[BlasGeometry], frame: u64) -> Option<gfx::RawId> {
-        if let Some((blas, used)) = self.built.get_mut(geometries) {
+    fn get(&mut self, geometry: &BlasGeometry, frame: u64) -> Option<gfx::RawId> {
+        if let Some((blas, used)) = self.built.get_mut(geometry) {
             *used = frame;
             return Some(blas.raw());
         }
-        let blas = gfx::Blas::new(geometries)?;
+        let blas = gfx::Blas::new(std::slice::from_ref(geometry))?;
         let raw = blas.raw();
-        self.built
-            .insert(geometries.to_vec(), (Rc::new(blas), frame));
+        self.built.insert(*geometry, (Rc::new(blas), frame));
         Some(raw)
     }
 
@@ -606,7 +610,7 @@ pub fn add_instances(
         return;
     }
     let frame = FRAME.with(Cell::get);
-    let Some(blas) = CACHE.with(|c| c.borrow_mut().get(&[geometry], frame)) else {
+    let Some(blas) = CACHE.with(|c| c.borrow_mut().get(&geometry, frame)) else {
         return;
     };
     let mask = if look.far { MASK_FAR } else { mask(geometry.opaque) };
@@ -644,7 +648,7 @@ pub fn add_packed_runs<I: IntoIterator<Item = Matrix4<f32>>>(
         return;
     }
     let frame = FRAME.with(Cell::get);
-    let Some(blas) = CACHE.with(|c| c.borrow_mut().get(&[geometry], frame)) else {
+    let Some(blas) = CACHE.with(|c| c.borrow_mut().get(&geometry, frame)) else {
         return;
     };
     let mask = if look.far { MASK_FAR } else { mask(geometry.opaque) };
@@ -872,6 +876,8 @@ pub struct RayTracedShadows {
     pub instance_count: usize,
     /// This frame's surface records.
     cutouts: gfx::Buffer,
+    /// The surface records as uploaded last (kept for its room).
+    record_bytes: Vec<u8>,
     /// The lamps' shadows, made when first traced.
     lamps: Option<lamps::LampShadows>,
     /// The ambient occlusion, made when first traced.
@@ -994,6 +1000,7 @@ impl RayTracedShadows {
             history_valid: false,
             previous: None,
             instance_count: 0,
+            record_bytes: Vec::new(),
             cutouts: gfx::Buffer::new(
                 gfx::BufferUsage::STORAGE,
                 gfx::BufferMemory::Dynamic,
@@ -1026,13 +1033,19 @@ impl RayTracedShadows {
     /// cut-outs collected with them.
     pub fn build(&mut self, instances: &[TlasInstance]) {
         self.instance_count = instances.len();
-        let (records, pending, albedo_pending) = SURFACES.with(|c| {
+        // The records as bytes, written into a buffer kept from frame to
+        // frame (the records' own list keeps its room for the next).
+        let mut bytes = std::mem::take(&mut self.record_bytes);
+        bytes.clear();
+        let (pending, albedo_pending) = SURFACES.with(|c| {
             let mut c = c.borrow_mut();
-            (
-                std::mem::take(&mut c.records),
-                std::mem::take(&mut c.pending),
-                std::mem::take(&mut c.albedo_pending),
-            )
+            for record in &c.records {
+                for word in record {
+                    bytes.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+            c.records.clear();
+            (std::mem::take(&mut c.pending), std::mem::take(&mut c.albedo_pending))
         });
         ATLAS.with(|atlas| {
             let mut atlas = atlas.borrow_mut();
@@ -1048,16 +1061,12 @@ impl RayTracedShadows {
                 atlas.draw(&self.quad, &texture, 0, layer);
             }
         });
-        let mut bytes: Vec<u8> = records
-            .iter()
-            .flatten()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
         if bytes.is_empty() {
             // Never empty: a zero-sized storage buffer cannot be bound.
             bytes.resize(std::mem::size_of::<SurfaceRecord>(), 0);
         }
         self.cutouts.replace(&bytes);
+        self.record_bytes = bytes;
         self.instance_count += gpu_instances::count();
         if skin::take_refit() {
             self.tlas.mark_stale();

@@ -99,6 +99,9 @@ struct Buf {
     high_water: usize,
     /// Serial of the last commands that used it.
     used: u64,
+    /// Its device address once asked for (0: not yet); the storage
+    /// replaced makes a new `Buf`.
+    address: u64,
 }
 
 struct Tex {
@@ -855,9 +858,26 @@ impl Device for VkDevice {
     }
 
     fn buffer_address(&self, buffer: RawId) -> u64 {
-        self.with(|s| match (s.gpu.accel_fn.is_some(), s.use_buffer(buffer)) {
-            (true, Some((b, _))) => s.buffer_address(b),
-            _ => 0,
+        self.with(|s| {
+            if s.gpu.accel_fn.is_none() {
+                return 0;
+            }
+            // Asked for every collected mesh each frame: the driver is
+            // asked once per storage.
+            let serial = s.serial;
+            let Some(buf) = s.buffers.get_mut(&buffer) else {
+                return 0;
+            };
+            buf.used = serial;
+            if buf.address == 0 {
+                let vk_buffer = buf.buffer;
+                let address = s.buffer_address(vk_buffer);
+                if let Some(buf) = s.buffers.get_mut(&buffer) {
+                    buf.address = address;
+                }
+                return address;
+            }
+            buf.address
         })
     }
 

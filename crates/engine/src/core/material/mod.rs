@@ -64,6 +64,25 @@ pub struct CompiledGraph {
     code: RefCell<HashMap<Variant, Option<Rc<Generated>>>>,
     /// Whether the output's opacity is wired.
     opacity_wired: bool,
+    /// The texture parameters the output's opacity may come from, in the
+    /// order `Material::opacity_texture` looks at them, each with the
+    /// channel it is read from (worked out once: the walk depends on the
+    /// graph alone, which texture is set only on the material).
+    opacity_sources: Vec<(usize, u32)>,
+    /// Indices of the parameters rays look at (`raytracing::Look::of`).
+    pub(crate) look_params: LookParams,
+}
+
+/// Where the parameters reflections see are in a graph (Standard PBR's
+/// names; other graphs with the same names alike).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LookParams {
+    pub base_color: Option<usize>,
+    pub base_color_map: Option<usize>,
+    pub emissive: Option<usize>,
+    pub emissive_strength: Option<usize>,
+    pub uv_scale: Option<usize>,
+    pub uv_offset: Option<usize>,
 }
 
 impl CompiledGraph {
@@ -97,8 +116,20 @@ impl CompiledGraph {
         let opacity_wired = graph
             .output_node()
             .is_some_and(|o| graph.wire_into(o.id, graph::output::OPACITY).is_some());
+        let opacity_sources = opacity_sources(&graph);
+        let index = |name: &str| graph.params.iter().position(|p| p.name == name);
+        let look_params = LookParams {
+            base_color: index(standard::params::BASE_COLOR),
+            base_color_map: index(standard::params::BASE_COLOR_MAP),
+            emissive: index(standard::params::EMISSIVE),
+            emissive_strength: index(standard::params::EMISSIVE_STRENGTH),
+            uv_scale: index(standard::params::UV_SCALE),
+            uv_offset: index(standard::params::UV_OFFSET),
+        };
         Rc::new(CompiledGraph {
             opacity_wired,
+            opacity_sources,
+            look_params,
             graph,
             name: name.to_string(),
             key,
@@ -130,6 +161,50 @@ impl CompiledGraph {
     fn param_index(&self, name: &str) -> Option<usize> {
         self.graph.params.iter().position(|p| p.name == name)
     }
+}
+
+/// The texture parameters the output's opacity is read from, in the order
+/// they are tried, and the channel of each: followed upstream from the
+/// output's opacity. Straight from a texture's R, G, B or A pin: that
+/// channel; through other nodes: the first texture upstream, its alpha.
+/// A texture node ends its branch whether its texture is set or not.
+fn opacity_sources(graph: &MaterialGraph) -> Vec<(usize, u32)> {
+    use graph::NodeKind;
+    let mut sources = Vec::new();
+    let Some(output) = graph.output_node() else {
+        return sources;
+    };
+    let Some(wire) = graph.wire_into(output.id, graph::output::OPACITY) else {
+        return sources;
+    };
+    let mut channel = match (graph.node(wire.from.node).map(|n| &n.kind), wire.from.pin) {
+        (Some(NodeKind::SampleTexture), 2..=5) => Some(u32::from(wire.from.pin) - 2),
+        _ => None,
+    };
+    let mut stack = vec![wire.from.node];
+    let mut seen = Vec::new();
+    while let Some(id) = stack.pop() {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        let Some(node) = graph.node(id) else {
+            continue;
+        };
+        if node.kind == NodeKind::SampleTexture {
+            let param = graph.wire_into(id, 0).and_then(|w| graph.node(w.from.node)).and_then(|n| match &n.kind {
+                NodeKind::Parameter(name) => Some(name.clone()),
+                _ => None,
+            });
+            if let Some(index) = param.and_then(|name| graph.params.iter().position(|p| p.name == name)) {
+                sources.push((index, channel.unwrap_or(3)));
+            }
+            continue;
+        }
+        channel = None;
+        stack.extend(graph.wires.iter().filter(|w| w.to.node == id).map(|w| w.from.node));
+    }
+    sources
 }
 
 thread_local! {
@@ -314,41 +389,27 @@ impl Material {
     /// ray traced shadows, which test leaves against it. `None` when the
     /// opacity comes from no texture, or the texture is not set.
     pub fn opacity_texture(&self) -> Option<(&Texture, u32)> {
-        use graph::NodeKind;
-        let graph = &self.graph.graph;
-        let output = graph.output_node()?;
-        let wire = graph.wire_into(output.id, graph::output::OPACITY)?;
-        // Straight from a texture's R, G, B or A pin: that channel; through
-        // other nodes: the first texture upstream, its alpha.
-        let mut channel = match (graph.node(wire.from.node).map(|n| &n.kind), wire.from.pin) {
-            (Some(NodeKind::SampleTexture), 2..=5) => Some(u32::from(wire.from.pin) - 2),
+        self.graph.opacity_sources.iter().find_map(|&(index, channel)| match self.values.get(index) {
+            Some(ParamValue::Texture(Some(texture))) => Some((texture, channel)),
             _ => None,
-        };
-        let mut stack = vec![wire.from.node];
-        let mut seen = Vec::new();
-        while let Some(id) = stack.pop() {
-            if seen.contains(&id) {
-                continue;
-            }
-            seen.push(id);
-            let Some(node) = graph.node(id) else {
-                continue;
-            };
-            if node.kind == NodeKind::SampleTexture {
-                let param = graph.wire_into(id, 0).and_then(|w| graph.node(w.from.node)).and_then(|n| match &n.kind {
-                    NodeKind::Parameter(name) => Some(name.clone()),
-                    _ => None,
-                });
-                let index = param.and_then(|name| graph.params.iter().position(|p| p.name == name));
-                if let Some(ParamValue::Texture(Some(texture))) = index.and_then(|i| self.values.get(i)) {
-                    return Some((texture, channel.take().unwrap_or(3)));
-                }
-                continue;
-            }
-            channel = None;
-            stack.extend(graph.wires.iter().filter(|w| w.to.node == id).map(|w| w.from.node));
+        })
+    }
+
+    /// The numbers of parameter `index` (as `number`), `None` for none or
+    /// a texture.
+    pub(crate) fn number_at(&self, index: Option<usize>) -> Option<[f32; 4]> {
+        match self.values.get(index?)? {
+            ParamValue::Number(_, v) => Some(*v),
+            ParamValue::Texture(_) => None,
         }
-        None
+    }
+
+    /// The texture set on parameter `index` (as `texture`).
+    pub(crate) fn texture_at(&self, index: Option<usize>) -> Option<&Texture> {
+        match self.values.get(index?)? {
+            ParamValue::Texture(t) => t.as_ref(),
+            ParamValue::Number(..) => None,
+        }
     }
 
     pub fn graph(&self) -> &Rc<CompiledGraph> {
