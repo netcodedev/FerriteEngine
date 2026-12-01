@@ -295,7 +295,8 @@ pub(super) fn write(build: impl FnOnce(Option<&gfx::TlasGpuInstances>)) {
 /// Stands for everything the records are made from: the same key, the same
 /// records.
 fn key_of(jobs: &[Job]) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // Fx, not SipHash: thousands of numbers every frame.
+    let mut hasher = crate::core::gfx::fx::FxHasher::default();
     // Anything written into the pool since may have taken a run given back.
     crate::terrain::scatter::pool_writes().hash(&mut hasher);
     for job in jobs {

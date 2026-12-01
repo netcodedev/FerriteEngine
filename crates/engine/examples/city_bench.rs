@@ -87,13 +87,30 @@ fn texture(seed: u32, size: u32, alpha_holes: bool) -> Texture {
     t
 }
 
-/// Nanoseconds this thread ran on a CPU (`/proc/thread-self/schedstat`):
+/// Nanoseconds this thread ran on a CPU (`CLOCK_THREAD_CPUTIME_ID`):
 /// what a frame's work cost, whatever else the machine was busy with.
+#[cfg(target_os = "linux")]
 fn thread_cpu_ns() -> u64 {
-    std::fs::read_to_string("/proc/thread-self/schedstat")
-        .ok()
-        .and_then(|s| s.split_whitespace().next().and_then(|n| n.parse().ok()))
-        .unwrap_or(0)
+    #[repr(C)]
+    struct Timespec {
+        seconds: i64,
+        nanoseconds: i64,
+    }
+    extern "C" {
+        fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+    }
+    const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+    let mut time = Timespec { seconds: 0, nanoseconds: 0 };
+    // SAFETY: libc's clock_gettime writes the struct it is given.
+    if unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut time) } != 0 {
+        return 0;
+    }
+    time.seconds as u64 * 1_000_000_000 + time.nanoseconds as u64
+}
+
+#[cfg(not(target_os = "linux"))]
+fn thread_cpu_ns() -> u64 {
+    0
 }
 
 fn main() {
@@ -119,7 +136,8 @@ fn main() {
         }
     }
     ferrite::core::window::set_vsync(false);
-    ferrite::core::renderer::profiler::set_enabled(true);
+    // `CITY_BENCH_GPU=0`: no GPU pass timings.
+    ferrite::core::renderer::profiler::set_enabled(std::env::var("CITY_BENCH_GPU").map_or(true, |v| v != "0"));
     let mut gpu_sums = Vec::<f64>::new();
     let mut gpu_frames = 0usize;
     let knobs = graphics::engine();
@@ -158,7 +176,9 @@ fn main() {
     ComponentData::Camera {
         position: [0.0, 1.7, 0.0],
         yaw_deg: 30.0,
-        pitch_deg: 0.0,
+        // `CITY_BENCH_UP=1`: looking at the sky (nothing drawn: what is left
+        // is collecting the ray traced scene and the passes' fixed cost).
+        pitch_deg: if std::env::var("CITY_BENCH_UP").is_ok_and(|v| v == "1") { 89.0 } else { 0.0 },
         fov_deg: 70.0,
         near: 0.1,
         far: 20000.0,
