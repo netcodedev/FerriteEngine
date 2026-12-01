@@ -566,9 +566,27 @@ impl Material {
             return;
         }
         let graph = &self.graph;
+        let cutoff = match self.alpha {
+            AlphaMode::Cutout(c) => c,
+            AlphaMode::Opaque => -1.0,
+        };
+        // This very material (same revision, cut-off and settings) was the
+        // last bound to the program: its numbers are there; only the maps
+        // go on their units again (other draws use the units too).
+        let bound_as = (self.revision, graphics::change_count(), cutoff.to_bits());
         PROGRAM_VALUES.with(|state| {
             let mut state = state.borrow_mut();
             let held = state.entry(shader.id()).or_default();
+            if held.material == Some(bound_as) {
+                for (i, (_, texture)) in graph.uniforms.iter().enumerate() {
+                    if let (ParamValue::Texture(Some(t)), Some((_, unit))) = (&self.values[i], texture) {
+                        t.bind_to(*unit);
+                    }
+                }
+                return;
+            }
+            held.material = Some(bound_as);
+            let held = &mut held.values;
             // One slot per parameter, then the cut-off, then the levels.
             let wanted = graph.uniforms.len() + 1 + graph.levels.len();
             if held.len() != wanted {
@@ -608,10 +626,6 @@ impl Material {
                     _ => {}
                 }
             }
-            let cutoff = match self.alpha {
-                AlphaMode::Cutout(c) => c,
-                AlphaMode::Opaque => -1.0,
-            };
             let at = graph.uniforms.len();
             if held[at] != [cutoff; 4] {
                 shader.set_uniform_1f("materialCutoff", cutoff);
@@ -638,8 +652,18 @@ impl Material {
 
 thread_local! {
     /// What each program's material uniforms hold now (see `bind`).
-    static PROGRAM_VALUES: RefCell<crate::core::gfx::fx::FxHashMap<u32, Vec<[f32; 4]>>> = RefCell::new(Default::default());
+    static PROGRAM_VALUES: RefCell<crate::core::gfx::fx::FxHashMap<u32, HeldValues>> = RefCell::new(Default::default());
     static WARNED: RefCell<std::collections::HashSet<u64>> = RefCell::new(Default::default());
+}
+
+/// What a program's material uniforms hold (see `Material::bind`).
+#[derive(Default)]
+struct HeldValues {
+    /// The material whose values they all are: its revision, the
+    /// settings' change count and its cut-off (bits) then.
+    material: Option<(u64, u64, u32)>,
+    /// Per parameter, then the cut-off, then the levels.
+    values: Vec<[f32; 4]>,
 }
 
 /// Forget what was set on programs (a program was rebuilt, or uniforms

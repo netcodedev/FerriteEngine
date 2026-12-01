@@ -35,6 +35,14 @@ use super::{
     Model, ModelBuilder, ModelMesh, ModelMeshVertex,
 };
 
+/// The vertex layouts a model mesh is drawn with (worked out once).
+fn mesh_layouts() -> gfx::Layouts {
+    thread_local! {
+        static LAYOUTS: gfx::Layouts = gfx::Layouts::of(&[DynamicVertexArray::<ModelMeshVertex>::layout()]);
+    }
+    LAYOUTS.with(Clone::clone)
+}
+
 /// A pose revision no model had yet (see `Model::pose_revision`).
 fn next_pose_revision() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -537,6 +545,12 @@ impl Model {
         // The program and culling set up last: meshes of materials of the
         // same graph (most of them) share them.
         let mut current: Option<(u32, bool)> = None;
+        // Whether the current program holds the unskinned bones (one
+        // identity) already: set once per program, not per mesh.
+        let mut rest_bones = false;
+        // Where the meshes go: the same for all of them.
+        let placed = parent_transform * Matrix4::from_translation(self.position.to_vec());
+        let placed_scaled = placed * Matrix4::from_scale(self.scale);
         for (index, (name, mesh)) in self.meshes.iter().enumerate() {
             let shown = match only {
                 Some(only) => only.contains(name),
@@ -562,9 +576,12 @@ impl Model {
             let shader = material.program(pipeline);
             let shader = &*shader;
             if current != Some((shader.id(), material.two_sided)) {
+                if current.is_none_or(|(id, _)| id != shader.id()) {
+                    rest_bones = false;
+                }
                 current = Some((shader.id(), material.two_sided));
                 let mut desc = gfx::PipelineDesc {
-                    vertex_layouts: crate::core::gfx::Layouts::of(&[DynamicVertexArray::<ModelMeshVertex>::layout()]),
+                    vertex_layouts: mesh_layouts(),
                     depth: gfx::DepthState::LESS,
                     cull: if material.two_sided { gfx::Cull::None } else { gfx::Cull::Back },
                     ..Default::default()
@@ -600,19 +617,19 @@ impl Model {
                 let collapse = draws_to_screen && !self.hidden_bones.is_empty();
                 let bones = self.bones(index, mesh, collapse);
                 shader.set_uniform_mat4_array("boneTransforms", &bones);
-            } else {
+                rest_bones = false;
+            } else if !rest_bones {
                 // Unskinned mesh: vertices were authored with bone slot 0 + full
                 // weight (see ModelMesh::new), so feed the shader an identity at
                 // that slot.
-                shader
-                    .set_uniform_mat4_array("boneTransforms", &vec![Matrix4::identity()]);
+                shader.set_uniform_mat4_array("boneTransforms", &[Matrix4::identity()]);
+                rest_bones = true;
             }
             material.bind(shader);
-            let placed = parent_transform * Matrix4::from_translation(self.position.to_vec().into());
             if matches!(look, Look::Normal) && motion::recording() && hdr::writes_linear() {
-                self.record_motion(index, mesh, material.two_sided, placed * Matrix4::from_scale(self.scale));
+                self.record_motion(index, mesh, material.two_sided, placed_scaled);
             }
-            mesh.render(shader, placed, Some(self.scale));
+            mesh.render_placed(shader, &placed_scaled);
         }
     }
 

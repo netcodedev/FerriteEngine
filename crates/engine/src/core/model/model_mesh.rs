@@ -68,13 +68,10 @@ impl ModelMesh {
         }
     }
 
-    pub fn render(&self, shader: &Shader, position: Matrix4<f32>, scale: Option<f32>) {
+    /// Draw it placed at `model` (object to world, scale included).
+    pub fn render_placed(&self, shader: &Shader, model: &Matrix4<f32>) {
         if let Some(vertex_array) = &self.vertex_array {
-            let mut model = position;
-            if let Some(scale) = scale {
-                model = model * cgmath::Matrix4::from_scale(scale);
-            }
-            shader.set_uniform_mat4("model", &model);
+            shader.set_uniform_mat4("model", model);
             vertex_array.draw();
         }
     }

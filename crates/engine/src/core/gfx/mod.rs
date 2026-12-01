@@ -266,6 +266,10 @@ thread_local! {
     static VIEWPORT: Cell<Rect> = const { Cell::new(Rect { x: 0, y: 0, width: 1, height: 1 }) };
     /// The samplers made so far: few, so a list is quicker than hashing.
     static SAMPLERS: RefCell<Vec<(SamplerDesc, RawId)>> = const { RefCell::new(Vec::new()) };
+    /// The sampler `sampler` gave last: what it was asked for, the
+    /// settings' change count then, and the answer (materials bind their
+    /// maps with the same sampler draw after draw).
+    static LAST_SAMPLER: Cell<Option<(SamplerDesc, u64, RawId)>> = const { Cell::new(None) };
 }
 
 /// GPU objects dropped since the last frame, possibly on other threads.
@@ -652,6 +656,18 @@ impl Drop for Texture {
 
 /// The sampler for `desc`, made once and kept.
 pub fn sampler(desc: &SamplerDesc) -> RawId {
+    let settings = crate::core::graphics::change_count();
+    if let Some((asked, at, raw)) = LAST_SAMPLER.with(Cell::get) {
+        if asked == *desc && at == settings {
+            return raw;
+        }
+    }
+    let raw = find_sampler(desc);
+    LAST_SAMPLER.with(|l| l.set(Some((*desc, settings, raw))));
+    raw
+}
+
+fn find_sampler(desc: &SamplerDesc) -> RawId {
     // Anisotropic filtering, where a sampler asks for it, is as strong as
     // the graphics settings say (`display.anisotropy`).
     let mut desc = *desc;
