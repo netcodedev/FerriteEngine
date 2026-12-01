@@ -666,18 +666,27 @@ impl State {
         let Some(p) = self.programs.get_mut(&program) else {
             return;
         };
+        // What the loop reads of the program, taken out of it (no lookup
+        // of the program per sampler); put back below.
         let mut cache = std::mem::take(&mut p.image_cache);
         if p.image_epoch != epoch {
             cache.iter_mut().for_each(|c| *c = None);
             p.image_epoch = epoch;
         }
-        let count = p.reflect.samplers.len();
-        cache.resize(count, None);
-        for (i, cached) in cache.iter_mut().enumerate() {
-            let p = &self.programs[&program];
-            let s = &p.reflect.samplers[i];
-            let (kind, shadow) = p.sampler_kinds[i];
-            let (binding, unit) = (s.binding, s.fixed_unit.unwrap_or(p.units[i]));
+        cache.resize(p.reflect.samplers.len(), None);
+        let units = std::mem::take(&mut p.units);
+        let slots: Vec<(u32, u32, TextureKind, bool)> = Vec::new();
+        let mut slots = std::mem::replace(&mut self.scratch_slots, slots);
+        slots.clear();
+        slots.extend(
+            p.reflect
+                .samplers
+                .iter()
+                .zip(&p.sampler_kinds)
+                .zip(&units)
+                .map(|((s, &(kind, shadow)), &unit)| (s.binding, s.fixed_unit.unwrap_or(unit), kind, shadow)),
+        );
+        for (&(binding, unit, kind, shadow), cached) in slots.iter().zip(cache.iter_mut()) {
             let (texture, sampler) = self.unit(unit, kind);
             let input = (unit, texture, sampler);
             if let Some((held, image)) = cached {
@@ -690,8 +699,10 @@ impl State {
             *cached = Some((input, image));
             out.push(image);
         }
+        self.scratch_slots = slots;
         if let Some(p) = self.programs.get_mut(&program) {
             p.image_cache = cache;
+            p.units = units;
         }
     }
 

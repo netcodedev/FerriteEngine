@@ -318,9 +318,9 @@ impl State {
         if !known {
             let mut sampled = std::mem::take(&mut self.scratch_sampled);
             sampled.clear();
+            // (A texture read by several samplers is listed for each: a
+            // second transition to the layout it has already is none.)
             sampled.extend(images.iter().map(|i| i.3));
-            sampled.sort_unstable();
-            sampled.dedup();
             let ready = self.ensure_rendering(&sampled);
             self.scratch_sampled = sampled;
             if !ready {

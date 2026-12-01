@@ -317,6 +317,9 @@ struct State {
     scratch_push: Vec<u64>,
     scratch_buffer_infos: Vec<(u32, vk::DescriptorType, vk::DescriptorBufferInfo)>,
     scratch_image_infos: Vec<(u32, vk::DescriptorImageInfo)>,
+    /// A program's samplers (binding, unit, kind, comparing) while their
+    /// bindings are worked out.
+    scratch_slots: Vec<(u32, u32, TextureKind, bool)>,
     scratch_accels: Vec<(u32, [vk::AccelerationStructureKHR; 1])>,
     /// Goes up with every layout change of a texture (`transition`).
     layout_epoch: u64,
@@ -715,6 +718,7 @@ pub(super) fn create(
         ready_epoch: u64::MAX,
         scratch_buffer_infos: Vec::new(),
         scratch_image_infos: Vec::new(),
+        scratch_slots: Vec::new(),
         scratch_accels: Vec::new(),
         last_push: Vec::new(),
         params_sets: FxHashMap::default(),
