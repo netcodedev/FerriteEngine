@@ -481,9 +481,7 @@ impl Model {
         parent_transform: &Matrix4<f32>,
         camera_projection: &Matrix4<f32>,
     ) {
-        let model_transform = parent_transform
-            * Matrix4::from_translation(self.position.to_vec())
-            * Matrix4::from_scale(self.scale);
+        let model_transform = self.root_transform(parent_transform);
         if let Some((min, max)) = self.cull_bounds {
             let visible = ViewFrustum::is_model_box_visible(camera_projection, &model_transform, min, max);
             ViewFrustum::count(Culled::Model, visible);
@@ -549,8 +547,7 @@ impl Model {
         // identity) already: set once per program, not per mesh.
         let mut rest_bones = false;
         // Where the meshes go: the same for all of them.
-        let placed = parent_transform * Matrix4::from_translation(self.position.to_vec());
-        let placed_scaled = placed * Matrix4::from_scale(self.scale);
+        let placed_scaled = self.root_transform(parent_transform);
         for (index, (name, mesh)) in self.meshes.iter().enumerate() {
             let shown = match only {
                 Some(only) => only.contains(name),
@@ -774,7 +771,7 @@ impl Model {
             vertices,
             indices,
             count: vertex_array.get_element_count() as u32,
-            layout: DynamicVertexArray::<ModelMeshVertex>::layout(),
+            layout: mesh_layouts()[0],
             two_sided,
             model,
             bones,
@@ -850,9 +847,17 @@ impl Model {
     /// Model space of the bones: `parent_transform` with the model's own
     /// position and scale; see `ik::Skeleton`.
     pub fn root_transform(&self, parent_transform: &Matrix4<f32>) -> Matrix4<f32> {
-        parent_transform
-            * Matrix4::from_translation(self.position.to_vec())
-            * Matrix4::from_scale(self.scale)
+        // Translation times scale, written out (one product per model and
+        // pass instead of two).
+        let (p, s) = (self.position, self.scale);
+        #[rustfmt::skip]
+        let placement = Matrix4::new(
+            s, 0.0, 0.0, 0.0,
+            0.0, s, 0.0, 0.0,
+            0.0, 0.0, s, 0.0,
+            p.x, p.y, p.z, 1.0,
+        );
+        parent_transform * placement
     }
 
     /// Bones to draw collapsed when drawing to the screen; see the field.

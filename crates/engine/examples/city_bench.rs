@@ -101,6 +101,8 @@ fn main() {
         ("shadows.raytraced", SettingValue::Toggle(rt)),
         ("shadows.raytraced_lights", SettingValue::Toggle(rt)),
         ("effects.ao", SettingValue::Choice(if rt { "RT-AO" } else { "SSAO" }.into())),
+        // `CITY_BENCH_TAA=1`: temporal anti-aliasing (motion vectors).
+        ("display.taa", SettingValue::Toggle(std::env::var("CITY_BENCH_TAA").is_ok_and(|v| v == "1"))),
     ] {
         if let Err(e) = graphics::set(key, value.clone()) {
             eprintln!("setting {key}: {e}");
