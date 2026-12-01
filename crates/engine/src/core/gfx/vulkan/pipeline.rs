@@ -841,7 +841,33 @@ impl State {
             self.keep_buffer_lists(program, buffer_infos, accels);
             return true;
         }
-        self.scratch_push = std::mem::replace(&mut self.last_push, key);
+        // Pushed descriptors stay until overwritten (or the set is
+        // disturbed by an incompatible layout): with the same layout as the
+        // last push in this command buffer, only what differs is pushed
+        // (a draw after one of another material: its maps, not the twenty
+        // other samplers, buffers and structures).
+        let previous = std::mem::replace(&mut self.last_push, key);
+        let key = &self.last_push;
+        let incremental = previous.len() == key.len() && previous[..2] == key[..2];
+        let changed = |at: usize, words: usize| !incremental || previous[at..at + words] != key[at..at + words];
+        let mut at = 2;
+        let mut image_changed = std::mem::take(&mut self.scratch_changed);
+        image_changed.clear();
+        for _ in images {
+            image_changed.push(changed(at, 3));
+            at += 3;
+        }
+        let buffer_start = image_changed.len();
+        for _ in &buffer_infos {
+            image_changed.push(changed(at, 4));
+            at += 4;
+        }
+        let accel_start = image_changed.len();
+        for _ in &accels {
+            image_changed.push(changed(at, 2));
+            at += 2;
+        }
+        self.scratch_push = previous;
         let mut image_infos = std::mem::take(&mut self.scratch_image_infos);
         image_infos.clear();
         image_infos.extend(images.iter().map(|&(binding, view, sampler, _)| {
@@ -851,7 +877,10 @@ impl State {
             )
         }));
         let mut writes = Vec::with_capacity(image_infos.len() + buffer_infos.len() + accels.len());
-        for (binding, info) in &image_infos {
+        for (i, (binding, info)) in image_infos.iter().enumerate() {
+            if !image_changed[i] {
+                continue;
+            }
             writes.push(
                 vk::WriteDescriptorSet::default()
                     .dst_binding(*binding)
@@ -859,7 +888,10 @@ impl State {
                     .image_info(std::slice::from_ref(info)),
             );
         }
-        for (binding, kind, info) in &buffer_infos {
+        for (i, (binding, kind, info)) in buffer_infos.iter().enumerate() {
+            if !image_changed[buffer_start + i] {
+                continue;
+            }
             writes.push(
                 vk::WriteDescriptorSet::default()
                     .dst_binding(*binding)
@@ -871,7 +903,10 @@ impl State {
             .iter()
             .map(|(_, handle)| vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(handle))
             .collect();
-        for ((binding, _), accel) in accels.iter().zip(accel_writes.iter_mut()) {
+        for (i, ((binding, _), accel)) in accels.iter().zip(accel_writes.iter_mut()).enumerate() {
+            if !image_changed[accel_start + i] {
+                continue;
+            }
             writes.push(
                 vk::WriteDescriptorSet::default()
                     .dst_binding(*binding)
@@ -887,6 +922,7 @@ impl State {
         }
         drop(writes);
         drop(accel_writes);
+        self.scratch_changed = image_changed;
         self.scratch_image_infos = image_infos;
         self.keep_buffer_lists(program, buffer_infos, accels);
         true
