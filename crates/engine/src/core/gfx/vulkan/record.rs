@@ -39,6 +39,7 @@ impl State {
         }
         self.interrupt_rendering();
         self.pass = Some(Pass { target, color, depth });
+        self.binding_epoch += 1;
         self.viewport = Rect::sized(size.0, size.1);
         self.scissor = None;
         self.dynamic_dirty = true;
@@ -47,6 +48,7 @@ impl State {
     pub(super) fn end_pass(&mut self) {
         self.interrupt_rendering();
         self.pass = None;
+        self.binding_epoch += 1;
     }
 
     /// End rendering (doing the clears a pass begun asked for first), for
@@ -856,6 +858,7 @@ impl State {
     pub(super) fn end_frame(&mut self) {
         self.interrupt_rendering();
         self.pass = None;
+        self.binding_epoch += 1;
         let window_size = self.window.as_ref().map_or((1, 1), |w| w.size);
         let stale = self
             .swapchain

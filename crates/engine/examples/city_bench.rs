@@ -9,7 +9,8 @@
 //! [materials] [frames]` (defaults 530 10 24 300). Needs a display: the
 //! window is made hidden and never shown. Prints the scene's render time
 //! (the main thread's CPU per frame, `render_cpu_ms` in the editor) and the
-//! whole frame's, as median, mean and 95th percentile.
+//! whole frame's, as median, mean and 95th percentile. `CITY_BENCH_SHOT=
+//! file.png` saves the last frame.
 
 use ferrite::cgmath::{Matrix4, Point3, Vector3};
 use ferrite::core::{
@@ -203,6 +204,15 @@ fn main() {
         scene.render(&window);
         let render = render_start.elapsed();
         gfx::end_pass();
+        // The last frame as a picture (`CITY_BENCH_SHOT=file.png`), to
+        // compare what is drawn before and after a change.
+        if frame + 1 == frames + warmup {
+            if let Ok(path) = std::env::var("CITY_BENCH_SHOT") {
+                if let Err(e) = window.save_screenshot(std::path::Path::new(&path)) {
+                    eprintln!("screenshot: {e}");
+                }
+            }
+        }
         gfx::collect_garbage();
         gfx::end_frame();
         window.swap_buffers();

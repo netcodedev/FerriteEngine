@@ -44,6 +44,18 @@ use context::{Gpu, Swapchain};
 /// Frames recorded or executing at once.
 const FRAMES: usize = 2;
 
+/// Texture units kept in a flat list (`State::flat_units`).
+const FLAT_UNITS: u32 = 64;
+
+fn kind_index(kind: TextureKind) -> usize {
+    match kind {
+        TextureKind::D2 => 0,
+        TextureKind::D2Array => 1,
+        TextureKind::D3 => 2,
+        TextureKind::CubeArray => 3,
+    }
+}
+
 pub(super) struct VkDevice {
     state: RefCell<State>,
 }
@@ -133,6 +145,11 @@ struct Prog {
     params_layout: vk::DescriptorSetLayout,
     /// The texture unit each sampler reads (set by `set_uniform`).
     units: Vec<u32>,
+    /// Each sampler's binding as worked out last, with what it was
+    /// worked out from (unit, texture, sampler) and `State::binding_epoch`
+    /// then: a draw whose units hold the same reuses it.
+    image_cache: Vec<Option<((u32, RawId, RawId), ImageBinding)>>,
+    image_epoch: u64,
     /// View kind and whether it compares, per sampler.
     sampler_kinds: Vec<(TextureKind, bool)>,
     /// Buffer blocks, one per slot.
@@ -268,7 +285,14 @@ struct State {
     line: bool,
     stencil_reference: u8,
     bound_pipeline: vk::Pipeline,
+    /// What is bound to each texture unit (texture and sampler) by view
+    /// kind: units below `FLAT_UNITS` in a flat list, the rest in `units`.
+    flat_units: Vec<[(RawId, RawId); 4]>,
     units: FxHashMap<(u32, TextureKind), (RawId, RawId)>,
+    /// Goes up whenever what a unit's binding resolves to may change other
+    /// than by the unit itself: a pass begins or ends (attachments are not
+    /// sampled), textures, samplers or targets come or go.
+    binding_epoch: u64,
     uniform_buffers: FxHashMap<u32, (RawId, usize, usize)>,
     storage_buffers: FxHashMap<u32, (RawId, usize, usize)>,
     index_type: vk::IndexType,
@@ -289,6 +313,8 @@ struct State {
     scratch_images: Vec<ImageBinding>,
     scratch_sampled: Vec<RawId>,
     scratch_push: Vec<u64>,
+    scratch_buffer_infos: Vec<(u32, vk::DescriptorType, vk::DescriptorBufferInfo)>,
+    scratch_accels: Vec<(u32, [vk::AccelerationStructureKHR; 1])>,
     /// What was pushed last (layout and descriptors, see
     /// `push_descriptors`): an identical push is left out.
     last_push: Vec<u64>,
@@ -652,7 +678,9 @@ pub(super) fn create(
         line: false,
         stencil_reference: 0,
         bound_pipeline: vk::Pipeline::null(),
+        flat_units: vec![[(0, 0); 4]; FLAT_UNITS as usize],
         units: FxHashMap::default(),
+        binding_epoch: 1,
         uniform_buffers: FxHashMap::default(),
         storage_buffers: FxHashMap::default(),
         index_type: vk::IndexType::UINT32,
@@ -664,6 +692,8 @@ pub(super) fn create(
         scratch_images: Vec::new(),
         scratch_sampled: Vec::new(),
         scratch_push: Vec::new(),
+        scratch_buffer_infos: Vec::new(),
+        scratch_accels: Vec::new(),
         last_push: Vec::new(),
         params_sets: FxHashMap::default(),
         last_params: None,
@@ -773,6 +803,7 @@ impl Device for VkDevice {
         self.with(|s| {
             let id = s.id();
             s.samplers.insert(id, (*desc, [vk::Sampler::null(); 2]));
+            s.binding_epoch += 1;
             id
         })
     }
@@ -781,6 +812,7 @@ impl Device for VkDevice {
         self.with(|s| {
             let id = s.id();
             s.targets.insert(id, (colors.to_vec(), depth));
+            s.binding_epoch += 1;
             id
         })
     }
@@ -919,15 +951,11 @@ impl Device for VkDevice {
     }
 
     fn bind_texture(&self, slot: u32, texture: RawId, kind: TextureKind, sampler: RawId) {
-        self.with(|s| {
-            s.units.insert((slot, kind), (texture, sampler));
-        })
+        self.with(|s| s.set_unit(slot, kind, (texture, sampler)))
     }
 
     fn unbind_texture(&self, slot: u32, kind: TextureKind) {
-        self.with(|s| {
-            s.units.remove(&(slot, kind));
-        })
+        self.with(|s| s.set_unit(slot, kind, (0, 0)))
     }
 
     fn bind_uniform_buffer(&self, slot: u32, buffer: RawId, offset: usize, size: usize) {

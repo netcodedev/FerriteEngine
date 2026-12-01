@@ -176,6 +176,8 @@ impl State {
                     blocks: reflect.blocks.iter().map(|&size| ParamBlock { data: vec![0; size as usize], upload: None }).collect(),
                     params_layout,
                     units: vec![0; reflect.samplers.len()],
+                    image_cache: vec![None; reflect.samplers.len()],
+                    image_epoch: 0,
                     sampler_kinds,
                     buffers,
                     inputs,
@@ -296,6 +298,8 @@ impl State {
                     blocks: reflect.blocks.iter().map(|&size| ParamBlock { data: vec![0; size as usize], upload: None }).collect(),
                     params_layout,
                     units: vec![0; reflect.samplers.len()],
+                    image_cache: vec![None; reflect.samplers.len()],
+                    image_epoch: 0,
                     sampler_kinds: reflect.samplers.iter().map(|s| convert::sampler_kind(&s.ty)).collect(),
                     buffers,
                     inputs: Vec::new(),
@@ -629,56 +633,103 @@ impl State {
         }
     }
 
+    /// What unit `unit` holds for view kind `kind`: texture and sampler
+    /// (0 for none).
+    pub(super) fn unit(&self, unit: u32, kind: TextureKind) -> (RawId, RawId) {
+        match self.flat_units.get(unit as usize) {
+            Some(slots) => slots[super::kind_index(kind)],
+            None => self.units.get(&(unit, kind)).copied().unwrap_or((0, 0)),
+        }
+    }
+
+    pub(super) fn set_unit(&mut self, unit: u32, kind: TextureKind, bound: (RawId, RawId)) {
+        match self.flat_units.get_mut(unit as usize) {
+            Some(slots) => slots[super::kind_index(kind)] = bound,
+            None if bound == (0, 0) => {
+                self.units.remove(&(unit, kind));
+            }
+            None => {
+                self.units.insert((unit, kind), bound);
+            }
+        }
+    }
+
     /// For each sampler of `program`, into `out`: binding, view, sampler
     /// and the texture read (a stand-in where nothing fitting is bound).
+    /// A sampler whose unit holds what it held last time, with nothing
+    /// else changed since (`binding_epoch`), keeps what was worked out then.
     pub(super) fn sampler_bindings(&mut self, program: RawId, out: &mut Vec<ImageBinding>) {
         out.clear();
-        let Some(p) = self.programs.get(&program) else {
+        let epoch = self.binding_epoch;
+        let Some(p) = self.programs.get_mut(&program) else {
             return;
         };
+        let mut cache = std::mem::take(&mut p.image_cache);
+        if p.image_epoch != epoch {
+            cache.iter_mut().for_each(|c| *c = None);
+            p.image_epoch = epoch;
+        }
         let count = p.reflect.samplers.len();
-        for i in 0..count {
-            let Some(p) = self.programs.get(&program) else {
-                return;
-            };
+        cache.resize(count, None);
+        for (i, cached) in cache.iter_mut().enumerate() {
+            let p = &self.programs[&program];
             let s = &p.reflect.samplers[i];
             let (kind, shadow) = p.sampler_kinds[i];
             let (binding, unit) = (s.binding, s.fixed_unit.unwrap_or(p.units[i]));
-            let (mut texture, sampler) = self.units.get(&(unit, kind)).copied().unwrap_or((0, 0));
-            let fits = self.textures.get(&texture).is_some_and(|t| {
-                t.desc.kind == kind
-                    && t.desc.samples == 1
-                    && t.view != vk::ImageView::null()
-                    && (!shadow || t.desc.format.is_depth())
-            });
-            let attached = texture != 0 && self.is_attached(texture);
-            if !fits || attached {
-                if attached {
-                    self.warn_once("a texture drawn into is also sampled; a stand-in is read".into());
+            let (texture, sampler) = self.unit(unit, kind);
+            let input = (unit, texture, sampler);
+            if let Some((held, image)) = cached {
+                if *held == input {
+                    out.push(*image);
+                    continue;
                 }
-                texture = self.dummy_textures[&(kind, shadow)];
             }
-            let variant = shadow as usize;
-            let cached = self.samplers.get(&sampler).map(|s| s.1[variant]).filter(|s| *s != vk::Sampler::null());
-            let vk_sampler = match cached {
-                Some(s) => s,
-                None => {
-                    let mut desc = self.samplers.get(&sampler).map_or(SamplerDesc::LINEAR_CLAMP, |s| s.0);
-                    if shadow && desc.compare.is_none() {
-                        desc.compare = Some(CompareFunc::LessEqual);
-                    }
-                    if !shadow {
-                        desc.compare = None;
-                    }
-                    let s = self.sampler_for(&desc);
-                    if let Some(entry) = self.samplers.get_mut(&sampler) {
-                        entry.1[variant] = s;
-                    }
-                    s
-                }
-            };
-            out.push((binding, self.textures[&texture].view, vk_sampler, texture));
+            let image = self.resolve_sampler(binding, kind, shadow, texture, sampler);
+            *cached = Some((input, image));
+            out.push(image);
         }
+        if let Some(p) = self.programs.get_mut(&program) {
+            p.image_cache = cache;
+        }
+    }
+
+    /// The binding of a sampler of view kind `kind` (comparing: `shadow`)
+    /// at `binding` reading `texture` with `sampler`.
+    fn resolve_sampler(&mut self, binding: u32, kind: TextureKind, shadow: bool, texture: RawId, sampler: RawId) -> ImageBinding {
+        let mut texture = texture;
+        let fits = self.textures.get(&texture).is_some_and(|t| {
+            t.desc.kind == kind
+                && t.desc.samples == 1
+                && t.view != vk::ImageView::null()
+                && (!shadow || t.desc.format.is_depth())
+        });
+        let attached = texture != 0 && self.is_attached(texture);
+        if !fits || attached {
+            if attached {
+                self.warn_once("a texture drawn into is also sampled; a stand-in is read".into());
+            }
+            texture = self.dummy_textures[&(kind, shadow)];
+        }
+        let variant = shadow as usize;
+        let cached = self.samplers.get(&sampler).map(|s| s.1[variant]).filter(|s| *s != vk::Sampler::null());
+        let vk_sampler = match cached {
+            Some(s) => s,
+            None => {
+                let mut desc = self.samplers.get(&sampler).map_or(SamplerDesc::LINEAR_CLAMP, |s| s.0);
+                if shadow && desc.compare.is_none() {
+                    desc.compare = Some(CompareFunc::LessEqual);
+                }
+                if !shadow {
+                    desc.compare = None;
+                }
+                let s = self.sampler_for(&desc);
+                if let Some(entry) = self.samplers.get_mut(&sampler) {
+                    entry.1[variant] = s;
+                }
+                s
+            }
+        };
+        (binding, self.textures[&texture].view, vk_sampler, texture)
     }
 
     /// Push the program's descriptors: `images` from `sampler_bindings`,
@@ -688,9 +739,12 @@ impl State {
             return false;
         };
         let block_count = p.buffers.len();
+        let accel_count = p.reflect.accels.len();
         let layout = p.layout;
         let max_uniform = self.gpu.props.limits.max_uniform_buffer_range as u64;
-        let mut buffer_infos = Vec::with_capacity(block_count + 1);
+        // Scratch lists kept from draw to draw (no allocation per draw).
+        let mut buffer_infos = std::mem::take(&mut self.scratch_buffer_infos);
+        buffer_infos.clear();
         for i in 0..block_count {
             let b = self.programs[&program].buffers[i];
             let bound = if b.storage { self.storage_buffers.get(&b.slot) } else { self.uniform_buffers.get(&b.slot) }.copied();
@@ -714,8 +768,9 @@ impl State {
         }
         // The acceleration structures the program traces rays through: a
         // draw without one bound would read nothing valid.
-        let mut accels: Vec<(u32, [vk::AccelerationStructureKHR; 1])> = Vec::new();
-        for i in 0..self.programs[&program].reflect.accels.len() {
+        let mut accels = std::mem::take(&mut self.scratch_accels);
+        accels.clear();
+        for i in 0..accel_count {
             let slot = self.programs[&program].reflect.accels[i];
             // Nothing bound (the lit shaders while reflections are not ray
             // traced, or before the scene's structure is built): the empty
@@ -724,28 +779,21 @@ impl State {
             match bound.or_else(|| self.accels.get(&self.dummy_tlas)) {
                 Some(accel) => accels.push((glsl::ACCEL_BINDING_BASE + slot, [accel.handle])),
                 None => {
+                    self.scratch_buffer_infos = buffer_infos;
+                    self.scratch_accels = accels;
                     self.warn_once(format!("a draw that traces rays without a scene bound at slot {slot} is skipped"));
                     return false;
                 }
             }
         }
-        let image_infos: Vec<(u32, vk::DescriptorImageInfo)> = images
-            .iter()
-            .map(|&(binding, view, sampler, _)| {
-                (
-                    binding,
-                    vk::DescriptorImageInfo { sampler, image_view: view, image_layout: vk::ImageLayout::READ_ONLY_OPTIMAL },
-                )
-            })
-            .collect();
         // The same descriptors as pushed last, with the same layout: they
         // are still there.
         let mut key = std::mem::take(&mut self.scratch_push);
         key.clear();
         key.push(vk::Handle::as_raw(layout));
         key.push(point.as_raw() as u64);
-        for (binding, info) in &image_infos {
-            key.extend([*binding as u64, vk::Handle::as_raw(info.image_view), vk::Handle::as_raw(info.sampler)]);
+        for &(binding, view, sampler, _) in images {
+            key.extend([binding as u64, vk::Handle::as_raw(view), vk::Handle::as_raw(sampler)]);
         }
         for (binding, _, info) in &buffer_infos {
             key.extend([*binding as u64, vk::Handle::as_raw(info.buffer), info.offset, info.range]);
@@ -755,10 +803,21 @@ impl State {
         }
         if key == self.last_push {
             self.scratch_push = key;
+            self.scratch_buffer_infos = buffer_infos;
+            self.scratch_accels = accels;
             return true;
         }
         self.scratch_push = std::mem::replace(&mut self.last_push, key);
-        let mut writes = Vec::with_capacity(image_infos.len() + buffer_infos.len());
+        let image_infos: Vec<(u32, vk::DescriptorImageInfo)> = images
+            .iter()
+            .map(|&(binding, view, sampler, _)| {
+                (
+                    binding,
+                    vk::DescriptorImageInfo { sampler, image_view: view, image_layout: vk::ImageLayout::READ_ONLY_OPTIMAL },
+                )
+            })
+            .collect();
+        let mut writes = Vec::with_capacity(image_infos.len() + buffer_infos.len() + accels.len());
         for (binding, info) in &image_infos {
             writes.push(
                 vk::WriteDescriptorSet::default()
@@ -793,6 +852,10 @@ impl State {
                 self.gpu.push_fn.cmd_push_descriptor_set(self.cmd(), point, layout, 0, &writes);
             }
         }
+        drop(writes);
+        drop(accel_writes);
+        self.scratch_buffer_infos = buffer_infos;
+        self.scratch_accels = accels;
         true
     }
 

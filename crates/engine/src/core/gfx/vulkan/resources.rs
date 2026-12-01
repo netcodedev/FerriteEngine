@@ -413,6 +413,7 @@ impl State {
             let id = self.id();
             let mut desc = *desc;
             desc.samples = samples;
+            self.binding_epoch += 1;
             self.textures.insert(
                 id,
                 Tex {
@@ -864,6 +865,9 @@ impl State {
     }
 
     pub(super) fn destroy(&mut self, raw: Raw) {
+        if matches!(raw, Raw::Texture(_) | Raw::Sampler(_) | Raw::Target(_)) {
+            self.binding_epoch += 1;
+        }
         match raw {
             Raw::Buffer(id) => {
                 if let Some(mut b) = self.buffers.remove(&id) {
