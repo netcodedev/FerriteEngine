@@ -610,6 +610,13 @@ fn write<R>(f: impl FnOnce(&mut Global) -> R) -> R {
 /// The generation [`engine`] compares its per-thread copy with.
 static PUBLISHED: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// A number that changes whenever the settings change, without taking
+/// the settings' lock (for caches checked per draw); not the same number
+/// as `generation`.
+pub fn change_count() -> u64 {
+    PUBLISHED.load(Ordering::Acquire)
+}
+
 thread_local! {
     static ENGINE: Cell<Option<(u64, EngineKnobs)>> = const { Cell::new(None) };
 }

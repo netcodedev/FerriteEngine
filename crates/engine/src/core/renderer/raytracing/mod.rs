@@ -428,42 +428,93 @@ impl Surfaces {
     /// The record index for `geometry` cut out by `cutout` and looking
     /// like `look`, `NO_RECORD` when the rays cannot read its buffers.
     fn record(&mut self, geometry: &BlasGeometry, cutout: Option<&Cutout>, look: &Look) -> u32 {
-        let frame = FRAME.with(Cell::get);
-        let vertices = gfx::buffer_address(geometry.vertices);
-        let indices = geometry.indices.map_or(0, gfx::buffer_address);
-        if vertices == 0 || (geometry.indices.is_some() && indices == 0) {
+        let Some(template) = RecordTemplate::new(geometry, cutout, look) else {
             return NO_RECORD;
-        }
+        };
+        let opacity = template.opacity.then(|| cutout.map(|c| (c.texture, c.channel, c.cutoff, c.wind))).flatten();
+        let albedo = template.albedo.then_some(look.albedo).flatten();
+        self.finish(&template.record, opacity, albedo)
+    }
+
+    /// The record index of `record` (a `RecordTemplate`'s) with the atlas
+    /// layers of its `opacity` texture (channel, cut-off, wind) and its
+    /// `albedo` texture filled in for this frame.
+    fn finish(
+        &mut self,
+        record: &SurfaceRecord,
+        opacity: Option<(&Texture, u32, f32, [f32; 3])>,
+        albedo: Option<&Texture>,
+    ) -> u32 {
+        let frame = FRAME.with(Cell::get);
+        let mut record = *record;
         // The opacity texture's layer, when the rays can test it (else the
         // cut-out lets a share of the light through).
-        let mut opacity_layer = NONE;
-        let (mut cutoff, mut wind, mut uv) = (0.0f32, [0.0f32; 3], look.uv_offset);
-        if let Some(cutout) = cutout.filter(|_| !geometry.opaque) {
-            uv = Some(cutout.uv_offset);
-            let texture = cutout.texture.raw();
-            if texture != 0 {
-                if let Some((layer, new)) = self.layers.layer((texture, cutout.channel), frame) {
+        if let Some((texture, channel, cutoff, wind)) = opacity {
+            let raw = texture.raw();
+            if raw != 0 {
+                if let Some((layer, new)) = self.layers.layer((raw, channel), frame) {
                     if new {
-                        self.pending.push((cutout.texture.share(), cutout.channel, layer));
+                        self.pending.push((texture.share(), channel, layer));
                     }
-                    opacity_layer = layer;
-                    cutoff = cutout.cutoff;
-                    wind = cutout.wind;
+                    record[6] = layer;
+                    record[7] = cutoff.to_bits();
+                    record[9] = wind[0].to_bits();
+                    record[10] = wind[1].to_bits();
+                    record[11] = wind[2].to_bits();
                 }
             }
         }
-        let mut albedo_layer = NONE;
-        if let (Some(texture), Some(_)) = (look.albedo, look.uv_offset) {
+        if let Some(texture) = albedo {
             let raw = texture.raw();
             if raw != 0 {
                 if let Some((layer, new)) = self.albedo_layers.layer((raw, 0), frame) {
                     if new {
                         self.albedo_pending.push((texture.share(), layer));
                     }
-                    albedo_layer = layer;
+                    record[13] = layer;
                 }
             }
         }
+        if let Some(&index) = self.by_key.get(&record) {
+            return index;
+        }
+        let index = self.records.len() as u32;
+        if index >= NO_RECORD {
+            return NO_RECORD;
+        }
+        self.records.push(record);
+        self.by_key.insert(record, index);
+        index
+    }
+}
+
+/// A surface record without its atlas layers (`Surfaces::finish` adds
+/// them each frame): what a mesh's record is made of that stays while
+/// its buffers and material do.
+struct RecordTemplate {
+    record: SurfaceRecord,
+    /// Whether the cut-out's opacity texture is tested (its layer to fill).
+    opacity: bool,
+    /// Whether the look's albedo texture is read (its layer to fill).
+    albedo: bool,
+}
+
+impl RecordTemplate {
+    /// `None` when the rays cannot read the geometry's buffers.
+    fn new(geometry: &BlasGeometry, cutout: Option<&Cutout>, look: &Look) -> Option<Self> {
+        let vertices = gfx::buffer_address(geometry.vertices);
+        let indices = geometry.indices.map_or(0, gfx::buffer_address);
+        if vertices == 0 || (geometry.indices.is_some() && indices == 0) {
+            return None;
+        }
+        let mut uv = look.uv_offset;
+        let mut opacity = false;
+        if let Some(cutout) = cutout.filter(|_| !geometry.opaque) {
+            uv = Some(cutout.uv_offset);
+            // (Whether the texture is there yet is asked each frame.)
+            opacity = true;
+        }
+        let albedo = look.albedo.is_some() && look.uv_offset.is_some();
         let f = f32::to_bits;
         let [r, g, b, a] = look.base_color;
         let [er, eg, eb] = look.emissive;
@@ -475,14 +526,14 @@ impl Surfaces {
             (indices >> 32) as u32,
             geometry.stride / 4,
             uv.map_or(NONE, |o| o / 4),
-            opacity_layer,
-            f(cutoff),
+            NONE,
+            f(0.0),
             geometry.indices.is_some() as u32,
-            f(wind[0]),
-            f(wind[1]),
-            f(wind[2]),
+            f(0.0),
+            f(0.0),
+            f(0.0),
             look.color_offset.map_or(NONE, |o| o / 4),
-            albedo_layer,
+            NONE,
             f(r),
             f(g),
             f(b),
@@ -496,17 +547,69 @@ impl Surfaces {
             f(ov),
             look.far as u32,
         ];
-        if let Some(&index) = self.by_key.get(&record) {
-            return index;
-        }
-        let index = self.records.len() as u32;
-        if index >= NO_RECORD {
-            return NO_RECORD;
-        }
-        self.records.push(record);
-        self.by_key.insert(record, index);
-        index
+        Some(RecordTemplate { record, opacity, albedo })
     }
+}
+
+/// A static mesh's part of the ray traced scene, worked out once and kept
+/// by its owner (a model) while its buffers and material stay: added each
+/// frame with `add_prepared` without looking anything up again.
+pub struct PreparedMesh {
+    /// Held: the cache keeps a structure someone holds (see `sweep`).
+    blas: Rc<gfx::Blas>,
+    mask: u8,
+    /// `None` when the rays cannot read its buffers (no record).
+    template: Option<SurfaceRecord>,
+    opacity: Option<(Texture, u32, f32, [f32; 3])>,
+    albedo: Option<Texture>,
+}
+
+/// `geometry` looking like `look` (cut out by `cutout`), prepared to be
+/// added frame after frame (`add_prepared`). `None` while not collecting,
+/// for fewer than three elements, or without a structure.
+pub fn prepare_mesh(geometry: BlasGeometry, cutout: Option<Cutout>, look: &Look) -> Option<PreparedMesh> {
+    if !collecting() || geometry.count < 3 {
+        return None;
+    }
+    let frame = FRAME.with(Cell::get);
+    let blas = CACHE.with(|c| c.borrow_mut().get_shared(&geometry, frame))?;
+    let mask = if look.far { MASK_FAR } else { mask(geometry.opaque) };
+    let template = RecordTemplate::new(&geometry, cutout.as_ref(), look);
+    let opacity = match (&template, &cutout) {
+        (Some(t), Some(c)) if t.opacity => Some((c.texture.share(), c.channel, c.cutoff, c.wind)),
+        _ => None,
+    };
+    let albedo = match (&template, look.albedo) {
+        (Some(t), Some(texture)) if t.albedo => Some(texture.share()),
+        _ => None,
+    };
+    Some(PreparedMesh { blas, mask, template: template.map(|t| t.record), opacity, albedo })
+}
+
+/// A prepared mesh placed at `transform` in this frame's scene.
+pub fn add_prepared(mesh: &PreparedMesh, transform: &Matrix4<f32>) {
+    if !collecting() {
+        return;
+    }
+    let custom = match &mesh.template {
+        Some(record) => SURFACES.with(|c| {
+            c.borrow_mut().finish(
+                record,
+                mesh.opacity.as_ref().map(|(t, channel, cutoff, wind)| (t, *channel, *cutoff, *wind)),
+                mesh.albedo.as_ref(),
+            )
+        }),
+        None => NO_RECORD,
+    };
+    let columns: [[f32; 4]; 4] = (*transform).into();
+    INSTANCES.with(|instances| {
+        instances.borrow_mut().push(TlasInstance {
+            transform: TlasInstance::rows(&columns),
+            blas: mesh.blas.raw(),
+            mask: mesh.mask,
+            custom,
+        })
+    });
 }
 
 /// Bottom level structures by the mesh they were built from (hashed
@@ -528,11 +631,18 @@ impl BlasCache {
         Some(raw)
     }
 
+    /// The structure of `geometry` to hold on to (see `PreparedMesh`).
+    fn get_shared(&mut self, geometry: &BlasGeometry, frame: u64) -> Option<Rc<gfx::Blas>> {
+        self.get(geometry, frame)?;
+        self.built.get(geometry).map(|(blas, _)| blas.clone())
+    }
+
     /// Drop what was not used for a while (its mesh is likely gone; buffer
-    /// ids are never reused, so a mesh made later builds its own).
+    /// ids are never reused, so a mesh made later builds its own), unless
+    /// a prepared mesh holds it (it is used without being looked up).
     fn sweep(&mut self, frame: u64) {
         self.built
-            .retain(|_, (_, used)| frame.saturating_sub(*used) <= KEEP_FRAMES);
+            .retain(|_, (blas, used)| frame.saturating_sub(*used) <= KEEP_FRAMES || Rc::strong_count(blas) > 1);
     }
 
     fn len(&self) -> usize {

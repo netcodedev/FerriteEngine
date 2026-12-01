@@ -274,6 +274,17 @@ pub struct Material {
     /// `wind_sway` as last worked out, and the graphics settings'
     /// generation it holds for (asked for every collected mesh each frame).
     wind: Cell<Option<(u64, Option<[f32; 3]>)>>,
+    /// Unique to this material's graph and parameter values: a new one
+    /// with every change through `set_graph`, `set_param` or `set_texture`
+    /// (and for every copy), so what is worked out from them can be kept
+    /// by it (`revision`).
+    revision: u64,
+}
+
+/// A material revision no material had yet.
+fn next_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Clone for Material {
@@ -288,6 +299,7 @@ impl Clone for Material {
             shadows: self.shadows,
             programs: RefCell::new(self.programs.borrow().clone()),
             wind: Cell::new(None),
+            revision: next_revision(),
         }
     }
 }
@@ -312,6 +324,7 @@ impl Material {
             shadows: true,
             programs: RefCell::new(Vec::new()),
             wind: Cell::new(None),
+            revision: next_revision(),
         }
     }
 
@@ -327,7 +340,7 @@ impl Material {
     /// such as a vertex colour, counts as 1). `None` without a wind node,
     /// or when it neither sways nor flutters.
     pub fn wind_sway(&self) -> Option<[f32; 3]> {
-        let generation = graphics::generation();
+        let generation = graphics::change_count();
         if let Some((at, wind)) = self.wind.get() {
             if at == generation {
                 return wind;
@@ -412,6 +425,12 @@ impl Material {
         }
     }
 
+    /// Changes whenever the graph or a parameter changes (see the field);
+    /// the public fields (`alpha`, `shadows`, ...) are not covered.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn graph(&self) -> &Rc<CompiledGraph> {
         &self.graph
     }
@@ -419,6 +438,7 @@ impl Material {
     /// Use another graph; parameters of the same name and kind keep their
     /// values.
     pub fn set_graph(&mut self, graph: Rc<CompiledGraph>) {
+        self.revision = next_revision();
         self.programs.borrow_mut().clear();
         self.wind.set(None);
         let old = std::mem::replace(&mut self.graph, graph);
@@ -466,6 +486,7 @@ impl Material {
         let mut value = value;
         value[0] = param.high();
         self.values[i] = ParamValue::Number(param, value);
+        self.revision = next_revision();
         self.wind.set(None);
         true
     }
@@ -485,6 +506,7 @@ impl Material {
             return false;
         }
         self.values[i] = ParamValue::Texture(texture);
+        self.revision = next_revision();
         true
     }
 

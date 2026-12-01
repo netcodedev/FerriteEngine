@@ -50,6 +50,22 @@ pub fn read_scene(path: &str) -> Result<Scene, String> {
     crate::core::assets::vfs::read_scene(std::path::Path::new(path), model_post_process())
 }
 
+/// A mesh's prepared part of the ray traced scene and what it holds for.
+struct RayMesh {
+    key: RayMeshKey,
+    /// `None`: the rays do not see the mesh.
+    prepared: Option<crate::core::renderer::raytracing::PreparedMesh>,
+}
+
+/// What a mesh's part of the ray traced scene depends on: its material
+/// (revision, alpha, shadows), its buffers and the graphics settings.
+#[derive(Clone, Copy, PartialEq)]
+struct RayMeshKey {
+    material: Option<(u64, crate::core::material::AlphaMode, bool)>,
+    geometry: Option<crate::core::gfx::BlasGeometry>,
+    settings: u64,
+}
+
 pub struct Model {
     /// The file as assimp read it; shared by the instances of one load
     /// (see `Model::instance`).
@@ -99,6 +115,9 @@ pub struct Model {
     bone_cache: [RefCell<HashMap<usize, Vec<Matrix4<f32>>>>; 2],
     /// Changes with `bone_cache` (see `Model::pose_revision`).
     pose_revision: u64,
+    /// Each unskinned mesh's part of the ray traced scene, by mesh index,
+    /// with what it was worked out from (see `collect_for_ray_tracing`).
+    ray_meshes: RefCell<Vec<Option<RayMesh>>>,
     /// This model among all (from the same count as the pose revisions):
     /// what its meshes posed on the GPU are kept by (`raytracing::skin`).
     skin_id: u64,

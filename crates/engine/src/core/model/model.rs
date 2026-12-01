@@ -27,6 +27,7 @@ use crate::core::{
 };
 
 use super::{
+    RayMesh, RayMeshKey,
     model_materials::{
         canonical_slot, forget_predecoded, map_texture_type, maps_by_name, offer_predecoded, read_image, shared_map, MapKey,
         texture_candidates, upload_map,
@@ -114,6 +115,7 @@ impl Model {
             hidden_bones: Vec::new(),
             tint: None,
             bone_cache: Default::default(),
+            ray_meshes: Default::default(),
             pose_revision: next_pose_revision(),
             skin_id: next_pose_revision(),
             cull_bounds: None,
@@ -144,6 +146,7 @@ impl Model {
             hidden_bones: self.hidden_bones.clone(),
             tint: self.tint,
             bone_cache: Default::default(),
+            ray_meshes: Default::default(),
             pose_revision: next_pose_revision(),
             skin_id: next_pose_revision(),
             cull_bounds: self.cull_bounds,
@@ -650,6 +653,10 @@ impl Model {
                 continue;
             }
             let material = self.materials.get(mesh.material_index);
+            if mesh.root_bone.is_none() {
+                self.collect_static_mesh(index, mesh, material, model);
+                continue;
+            }
             let (shadows, visibility) = match material {
                 Some(material) => (material.shadows, raytracing::ray_visibility(material)),
                 None => (true, raytracing::RayVisibility::Opaque),
@@ -661,7 +668,7 @@ impl Model {
             let Some(geometry) = mesh.vertex_array.as_ref().and_then(|v| v.blas_geometry(opaque)) else {
                 continue;
             };
-            if mesh.root_bone.is_some() {
+            {
                 let Some((_, indices)) = mesh.vertex_array.as_ref().and_then(|v| v.raw_buffers()) else {
                     continue;
                 };
@@ -690,13 +697,47 @@ impl Model {
                     &raytracing::Look::of(material, None),
                     model,
                 );
-                continue;
             }
-            let uv_offset = std::mem::offset_of!(ModelMeshVertex, texture_coords) as u32;
-            let cutout = material.and_then(|material| raytracing::Cutout::of(material, uv_offset));
-            let look = raytracing::Look::of(material, Some(uv_offset));
-            raytracing::add_mesh(geometry, cutout, &look, model);
         }
+    }
+
+    /// `collect_for_ray_tracing` of an unskinned mesh (`index`): what it
+    /// hands over is worked out once and kept while the mesh's material,
+    /// buffers and the graphics settings stay (thousands of static meshes
+    /// are collected every frame).
+    fn collect_static_mesh(&self, index: usize, mesh: &ModelMesh, material: Option<&Material>, model: &Matrix4<f32>) {
+        let key = RayMeshKey {
+            material: material.map(|m| (m.revision(), m.alpha, m.shadows)),
+            geometry: mesh.vertex_array.as_ref().and_then(|v| v.blas_geometry(true)),
+            settings: crate::core::graphics::change_count(),
+        };
+        let mut cache = self.ray_meshes.borrow_mut();
+        if cache.len() < self.meshes.len() {
+            cache.resize_with(self.meshes.len(), || None);
+        }
+        let slot = &mut cache[index];
+        if slot.as_ref().is_none_or(|held| held.key != key) {
+            *slot = Some(RayMesh { key, prepared: Self::prepare_static_mesh(mesh, material) });
+        }
+        if let Some(prepared) = slot.as_ref().and_then(|held| held.prepared.as_ref()) {
+            raytracing::add_prepared(prepared, model);
+        }
+    }
+
+    fn prepare_static_mesh(mesh: &ModelMesh, material: Option<&Material>) -> Option<raytracing::PreparedMesh> {
+        let (shadows, visibility) = match material {
+            Some(material) => (material.shadows, raytracing::ray_visibility(material)),
+            None => (true, raytracing::RayVisibility::Opaque),
+        };
+        if !shadows || visibility == raytracing::RayVisibility::Hidden {
+            return None;
+        }
+        let opaque = visibility == raytracing::RayVisibility::Opaque;
+        let geometry = mesh.vertex_array.as_ref().and_then(|v| v.blas_geometry(opaque))?;
+        let uv_offset = std::mem::offset_of!(ModelMeshVertex, texture_coords) as u32;
+        let cutout = material.and_then(|material| raytracing::Cutout::of(material, uv_offset));
+        let look = raytracing::Look::of(material, Some(uv_offset));
+        raytracing::prepare_mesh(geometry, cutout, &look)
     }
 
     /// Tell the motion vectors where mesh `index` is drawn now, with the
