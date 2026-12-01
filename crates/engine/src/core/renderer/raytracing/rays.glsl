@@ -276,6 +276,50 @@ vec3 vec3Of(Cutout c, uint vertex, uint offset) {
     return uintBitsToFloat(uvec3(v.w[at], v.w[at + 1u], v.w[at + 2u]));
 }
 
+// Where the ray from `origin` along `direction` first meets something
+// solid within `tMax` (`traceClosest`'s test, without the colour):
+// `position`, and `normal`, the triangle's turned toward the ray where the
+// instance has a record to read it from (`hasNormal`). False when
+// nothing is there.
+bool traceSurface(vec3 origin, vec3 direction, float tMax, out vec3 position, out vec3 normal, out bool hasNormal) {
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, scene, gl_RayFlagsNoneEXT, MASK_ALL, origin, 0.0, direction, tMax);
+    while (rayQueryProceedEXT(query)) {
+        if (rayQueryGetIntersectionTypeEXT(query, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            uint record = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, false));
+            if (record == NO_CUTOUT || cutouts[record].far == 1u || cutouts[record].layer == NONE || solidAt(query, cutouts[record], origin, direction)) {
+                rayQueryConfirmIntersectionEXT(query);
+            }
+        }
+    }
+    hasNormal = false;
+    normal = -direction;
+    if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        return false;
+    }
+    position = origin + direction * rayQueryGetIntersectionTEXT(query, true);
+    uint record = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true));
+    if (record == NO_CUTOUT) {
+        return true;
+    }
+    Cutout c = cutouts[record];
+    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
+    uvec3 corners = uvec3(primitive * 3u) + uvec3(0u, 1u, 2u);
+    if (c.indexed == 1u) {
+        Words i = Words(c.indices);
+        corners = uvec3(i.w[corners.x], i.w[corners.y], i.w[corners.z]);
+    }
+    mat4x3 toWorld = rayQueryGetIntersectionObjectToWorldEXT(query, true);
+    vec3 p0 = toWorld * vec4(positionOf(c, corners.x), 1.0);
+    vec3 n = cross(toWorld * vec4(positionOf(c, corners.y), 1.0) - p0, toWorld * vec4(positionOf(c, corners.z), 1.0) - p0);
+    if (dot(n, n) > 1e-20) {
+        n = normalize(n);
+        normal = dot(n, direction) > 0.0 ? -n : n;
+        hasNormal = true;
+    }
+    return true;
+}
+
 // The nearest thing along the ray from `origin` up to `tMax`: opaque
 // geometry, cut-outs where their opacity texture is solid (whole where
 // the rays cannot test them). False when nothing is there.

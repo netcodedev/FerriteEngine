@@ -31,6 +31,28 @@ void main() {
     }
     vec3 position = relativeAt(texel);
     vec3 normal = normalAt(texel, position);
+    // The depth gives the surface only to centimetres or decimetres a
+    // kilometre or more from the world's origin (the shaders that drew it
+    // work in world coordinates), and its normal from neighbouring depths
+    // in steps: rays from walls started inside them or at their window
+    // ledges, drawing dark wedges beside the windows that changed as the
+    // camera moved (2026-12-01). The surface the camera's ray meets in the
+    // ray traced scene close to it is exact, and so is its triangle.
+    {
+        float seen = length(position);
+        float slack = 0.05 + seen * 0.01;
+        vec3 along = position / max(seen, 1e-4);
+        vec3 found;
+        vec3 facing;
+        bool hasNormal;
+        float from = max(seen - slack, 0.0);
+        if (traceSurface(eye + along * from, along, seen + slack - from, found, facing, hasNormal)) {
+            position = found - eye;
+            if (hasNormal) {
+                normal = facing;
+            }
+        }
+    }
 
     // A random direction within the light's disc.
     vec3 l = normalize(toLight);
