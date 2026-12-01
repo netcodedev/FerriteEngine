@@ -11,7 +11,11 @@
 //! player's settings), `SPOTS_SHOTS=dir` every `SPOTS_EVERY`th frame
 //! (default 30), `SPOTS_AT=x,y,z` (eye), `SPOTS_LOOK=yaw,pitch` (degrees),
 //! `SPOTS_VEL=x,z` (metres a frame), `SPOTS_SPIN` (degrees a frame),
-//! `SPOTS_SETTLE` (seconds the world loads first, default 90).
+//! `SPOTS_SETTLE` (seconds the world loads first, default 90),
+//! `SPOTS_SIZE=w,h` (the window), `SPOTS_VIEWPORT=x,y,w,h` (the view in
+//! part of it, as the editor docks it), `SPOTS_FROM=x,y,z` (where the
+//! camera waits while the world loads), `SPOTS_SET=key=value;...`
+//! (graphics settings by hand), `SPOTS_PROFILE` (passes timed).
 
 use ferrite::cgmath::{Point3, Rad};
 use ferrite::core::{
@@ -51,7 +55,9 @@ fn main() {
     game_scripts::register(&mut registry);
     script::install(registry);
 
-    let mut window = Window::new(1280, 720, "world spots");
+    let size = floats("SPOTS_SIZE", &[1280.0, 720.0]);
+    let viewport = env("SPOTS_VIEWPORT").map(|_| floats("SPOTS_VIEWPORT", &[]));
+    let mut window = Window::new(size[0] as u32, size[1] as u32, "world spots");
     if let Some(p) = env("SPOTS_PRESET").filter(|p| !p.is_empty()) {
         let level = match p.as_str() {
             "low" => Level::Low,
@@ -60,6 +66,23 @@ fn main() {
             _ => Level::Ultra,
         };
         graphics::set_preview(Some(level));
+    }
+    // `SPOTS_SET=key=value;key=value`: graphics settings by hand (a
+    // choice such as `display.msaa=off`, true/false, a number).
+    for pair in env("SPOTS_SET").unwrap_or_default().split(';').filter(|p| p.contains('=')) {
+        let (k, v) = pair.split_once('=').expect("key=value");
+        let value = match v {
+            "true" => graphics::SettingValue::Toggle(true),
+            "false" => graphics::SettingValue::Toggle(false),
+            _ => v.parse().map(graphics::SettingValue::Number).unwrap_or_else(|_| graphics::SettingValue::Choice(v.to_string())),
+        };
+        if let Err(e) = graphics::set(k, value) {
+            eprintln!("{k}: {e}");
+        }
+    }
+    // `SPOTS_PROFILE=1`: the passes timed, as the editor's statistics do.
+    if env("SPOTS_PROFILE").is_some() {
+        ferrite::core::renderer::profiler::set_enabled(true);
     }
     let _ = graphics::set("display.vsync", graphics::SettingValue::Toggle(false));
     ferrite::core::window::set_vsync(false);
@@ -90,12 +113,24 @@ fn main() {
         gfx::begin_window_pass(gfx::Load::Color([0.0, 0.0, 0.0, 1.0]), gfx::Load::Depth(1.0));
         window.handle_events(|_, _, _| {});
         let moved = frame.saturating_sub(settle.min(frame)) as f32;
-        let eye = Point3::new(at[0] + vel[0] * moved, at[1], at[2] + vel[1] * moved);
+        let mut eye = Point3::new(at[0] + vel[0] * moved, at[1], at[2] + vel[1] * moved);
+        // `SPOTS_FROM=x,y,z`: where the camera waits while the world loads
+        // (it jumps to `SPOTS_AT` once settled, as the editor's does).
+        if let (Some(from), true) = (env("SPOTS_FROM"), settle == usize::MAX) {
+            let f: Vec<f32> = from.split(',').filter_map(|s| s.parse().ok()).collect();
+            eye = Point3::new(f[0], f[1], f[2]);
+        }
         if scene.get_editor_camera_mut().is_none() {
             let camera = Camera::new(eye, Rad(0.0), Rad(0.0));
-            let projection = Projection::new(1280, 720, Rad(64f32.to_radians()), 0.1, 20000.0);
+            let (pw, ph) = viewport.as_ref().map_or((size[0] as u32, size[1] as u32), |v| (v[2] as u32, v[3] as u32));
+            let projection = Projection::new(pw, ph, Rad(64f32.to_radians()), 0.1, 20000.0);
             scene.set_editor_camera(Some(CameraComponent::new(camera, projection, CameraController::new(10.0, 1.0))));
             scene.set_physics_enabled(false);
+            // `SPOTS_VIEWPORT=x,y,w,h` (GL, from the bottom left): the view
+            // drawn into part of the window, as the editor docks it.
+            if let Some(v) = &viewport {
+                scene.set_viewport(Some([v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32]));
+            }
         }
         if let Some(camera) = scene.get_editor_camera_mut() {
             let c = camera.get_camera_mut();
