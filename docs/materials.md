@@ -335,6 +335,16 @@ says so here.
   (`PROGRAM_VALUES`); samplers stay on their units per program; materials
   cache their programs. Without that the render CPU time was 13 % above
   master (every house has material instances of its own).
+- Every material has a `revision` (`Material::revision`), new with each
+  change through `set_graph`, `set_param` or `set_texture` and for every
+  copy (the public fields `alpha`, `shadows`, ... are not covered). Since
+  2026-12-01 `bind` skips its parameter loop when the program's last
+  material was this one (same revision, cut-off and settings), binding
+  only its maps; models key their prepared ray traced meshes by it
+  (docs/ray-tracing.md). A graph works out once where its opacity texture
+  may come from and where the parameters reflections read are
+  (`CompiledGraph::opacity_sources`, `look_params`): no graph walk or
+  lookup by name per collected mesh.
 - **Wind node, changed from the plan:** a fifth input "Höhe" (reference
   height, default 1 m): the bend is `0.35 · H · (h/H)² · sway`. With 1 m it
   is the old grass formula bit for bit; trees need their height there, or

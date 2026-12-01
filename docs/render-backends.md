@@ -286,6 +286,59 @@ What is left in the start frames: the player's Mannequin (230 ms, read
 and uploaded when the scene is built), reading the world from its cache
 (~190 ms), uploading the Acer tree pack (~100 ms).
 
+### Draw submission CPU in a big city (2026-12-01)
+
+The game's big city (thousands of procedural houses, one model of up to
+a dozen meshes each) held the editor at 30–80 fps with the main thread's
+render CPU at 11–13 ms. `examples/city_bench` stands in for it on the
+real device, headless (a hidden window): 530 houses of 10 meshes on a
+grid around a camera at street level, 24 Standard PBR materials with
+maps (every eighth cut out), ray traced shadows, lamps and AO, ~134
+models drawn. `CITY_BENCH_STREAM=n` adds n houses a frame instead
+(flying over a city); `CITY_BENCH_SHOT` saves the last frame (pictures
+before and after each change were compared: mean difference <0.01/255);
+`CITY_BENCH_RT=0`, `CITY_BENCH_TAA=1`, `CITY_BENCH_UP=1` (look at the
+sky), `CITY_BENCH_GPU=0` vary it. It prints the scene's render time
+(wall and thread CPU), the frame, the wait for the GPU and GPU time per
+pass.
+
+| city_bench (RTX 4070 Ti, busy machine) | before | after |
+|---|---|---|
+| scene.render, steady, median | 5.0 ms | 2.8 ms |
+| 4 houses (40 meshes) added a frame: making them | 2.7 ms | 0.9 ms |
+| … frame (GPU wait) | 12.8 ms (6–10) | 4.3 ms (2) |
+| 8 houses a frame: frame mean / p95 | 13.6 / 24.1 ms | 4.8 / 6.2 ms |
+
+What changed (each its own commit):
+- Ray traced scene: see docs/ray-tracing.md (prepared meshes per model,
+  Fx-hashed BLAS cache by one geometry, no SipHash or graph walks per
+  mesh, buffer addresses cached per storage, records copied as one).
+- New BLASes of a frame built in one batch, scratch from a per-frame
+  arena (`accel.rs`): the per-build scratch buffers had fragmented
+  gpu-allocator's free list, whose best-fit search then took 41 % of the
+  main thread while streaming, and the serialized builds ~9 ms of GPU.
+- Sampler bindings: texture units are a flat list; each program keeps
+  every sampler's resolved binding with what its unit held
+  (`binding_epoch` covers passes, textures, samplers, targets coming or
+  going). Readiness of sampled textures is checked again only when they
+  or a layout changed (`layout_epoch`).
+- Descriptors: a program's buffer and structure descriptors are worked
+  out once per frame (`buffer_epoch`); only the descriptors that changed
+  since the last push with the same layout are pushed (push descriptors
+  stay until overwritten); scratch lists instead of allocations.
+- Uniforms: values written as one run of bytes; `Material::bind` skips
+  its loop for the program's last material; models set the bone
+  identity, layouts and their transform once per model, not per mesh.
+- `Model::init` no longer allocates a Vec per vertex.
+
+Not in the bench: terrain, scatter (`gpu_instances::key_of` now uses Fx),
+physics. Colliders: the engine's `PhysicsEngine::add_collider` inserts
+plainly; parry's `Bvh::rebuild_range_binned` on the main thread comes
+from building a `TriMesh` (with its pseudo-normals and flags, the
+game's) and from rapier's broad-phase optimizer, which runs inline in
+the step that removed colliders. What is left per draw is mostly the
+driver's command recording and the lit programs' many descriptors.
+
 ## Verification
 
 - `cargo test` (engine, scripts) green at every commit.

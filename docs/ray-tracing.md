@@ -28,7 +28,18 @@ Each frame:
    plus 128 m), into a 1×1 target. Models, terrain chunks and landscape
    scatter do not draw then but hand their meshes over. Each mesh gets a
    bottom level acceleration structure once (kept while it is used), each
-   placed mesh an instance in this frame's top level structure. That
+   placed mesh an instance in this frame's top level structure. A model's
+   unskinned meshes are prepared once (`raytracing::prepare_mesh`: the
+   structure, held; the surface record with its buffer addresses, look and
+   cut-out; the mask) and kept by the model while the mesh's material
+   (`Material::revision`, alpha, shadows), buffers and the graphics
+   settings stay; each frame only fills in the atlas layers and adds the
+   instance (`add_prepared`), without hashing. New static structures of a
+   frame are built together at the end of its upload commands, after one
+   barrier, with scratch memory from one buffer per frame slot (Vulkan:
+   `flush_blas_builds`, `scratch`): a barrier and scratch buffer per build
+   cost the GPU ~9 ms a frame and fragmented the allocator while a city
+   streamed in (2026-12-01, docs/render-backends.md). That
    structure is left as it is when nothing changed, refit in place when
    only transforms changed (at most 30 times in a row), and built anew
    when instances came or went. Skinned meshes (characters) are skinned

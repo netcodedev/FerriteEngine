@@ -1,5 +1,5 @@
 //! CPU cost of drawing a city of static models (docs/render-backends.md,
-//! "Measuring the draw path"): `houses` models of `parts` meshes each, on
+//! "Draw submission CPU in a big city"): `houses` models of `parts` meshes each, on
 //! a grid around a camera at street level, with `materials` Standard PBR
 //! materials (colour, normal and roughness maps; every eighth one cut out
 //! with an opacity map), drawn by the scene's real passes on the real
