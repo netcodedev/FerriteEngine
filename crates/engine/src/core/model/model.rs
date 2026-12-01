@@ -322,12 +322,12 @@ impl Model {
             let mut model_mesh = ModelMesh::new(
                 mesh.vertices
                     .iter()
-                    .flat_map(|v| vec![v.x, v.y, v.z])
+                    .flat_map(|v| [v.x, v.y, v.z])
                     .collect(),
                 indices,
                 mesh.normals
                     .iter()
-                    .flat_map(|v| vec![v.x, v.y, v.z])
+                    .flat_map(|v| [v.x, v.y, v.z])
                     .collect(),
                 texture_coords,
                 super::model_geometry::vertex_colors(mesh),
