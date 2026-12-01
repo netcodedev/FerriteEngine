@@ -260,6 +260,7 @@ impl State {
             let buf = self.buffers.get_mut(&id).expect("looked up above");
             let old = (buf.buffer, buf.allocation.take(), buf.ptr);
             buf.buffer = nb;
+            self.buffer_epoch += 1;
             buf.allocation = Some(na);
             buf.ptr = nptr;
             buf.high_water = 0;
@@ -300,6 +301,7 @@ impl State {
         };
         let buf = self.buffers.get_mut(&id).expect("looked up above");
         let old = (buf.buffer, buf.allocation.take(), buf.size);
+        self.buffer_epoch += 1;
         *buf = Buf { buffer: nb, allocation: Some(na), size, memory, ptr: nptr, high_water: 0, used: 0, address: 0 };
         if let Some(a) = old.1 {
             self.retire(Retired::Buffer(old.0, a, old.2));
@@ -868,6 +870,9 @@ impl State {
     pub(super) fn destroy(&mut self, raw: Raw) {
         if matches!(raw, Raw::Texture(_) | Raw::Sampler(_) | Raw::Target(_)) {
             self.binding_epoch += 1;
+        }
+        if matches!(raw, Raw::Buffer(_) | Raw::Accel(_)) {
+            self.buffer_epoch += 1;
         }
         match raw {
             Raw::Buffer(id) => {

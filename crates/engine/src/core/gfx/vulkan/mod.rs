@@ -152,6 +152,11 @@ struct Prog {
     /// then: a draw whose units hold the same reuses it.
     image_cache: Vec<Option<((u32, RawId, RawId), ImageBinding)>>,
     image_epoch: u64,
+    /// The buffers and structures it reads (`push_descriptors`), with the
+    /// `State::buffer_epoch` and serial they were worked out at.
+    buffers_for: (u64, u64),
+    cached_buffer_infos: Vec<(u32, vk::DescriptorType, vk::DescriptorBufferInfo)>,
+    cached_accels: Vec<(u32, [vk::AccelerationStructureKHR; 1])>,
     /// View kind and whether it compares, per sampler.
     sampler_kinds: Vec<(TextureKind, bool)>,
     /// Buffer blocks, one per slot.
@@ -295,6 +300,9 @@ struct State {
     /// than by the unit itself: a pass begins or ends (attachments are not
     /// sampled), textures, samplers or targets come or go.
     binding_epoch: u64,
+    /// Goes up whenever a buffer or structure binding, or the storage of a
+    /// buffer or structure, changes (see `push_descriptors`).
+    buffer_epoch: u64,
     uniform_buffers: FxHashMap<u32, (RawId, usize, usize)>,
     storage_buffers: FxHashMap<u32, (RawId, usize, usize)>,
     index_type: vk::IndexType,
@@ -702,6 +710,7 @@ pub(super) fn create(
         flat_units: vec![[(0, 0); 4]; FLAT_UNITS as usize],
         units: FxHashMap::default(),
         binding_epoch: 1,
+        buffer_epoch: 1,
         uniform_buffers: FxHashMap::default(),
         storage_buffers: FxHashMap::default(),
         index_type: vk::IndexType::UINT32,
@@ -913,6 +922,7 @@ impl Device for VkDevice {
     fn bind_accel(&self, slot: u32, accel: RawId) {
         self.with(|s| {
             s.bound_accels.insert(slot, accel);
+            s.buffer_epoch += 1;
         })
     }
 
@@ -988,12 +998,14 @@ impl Device for VkDevice {
     fn bind_uniform_buffer(&self, slot: u32, buffer: RawId, offset: usize, size: usize) {
         self.with(|s| {
             s.uniform_buffers.insert(slot, (buffer, offset, size));
+            s.buffer_epoch += 1;
         })
     }
 
     fn bind_storage_buffer(&self, slot: u32, buffer: RawId, offset: usize, size: usize) {
         self.with(|s| {
             s.storage_buffers.insert(slot, (buffer, offset, size));
+            s.buffer_epoch += 1;
         })
     }
 

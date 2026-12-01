@@ -177,6 +177,9 @@ impl State {
                     params_layout,
                     units: vec![0; reflect.samplers.len()],
                     image_cache: vec![None; reflect.samplers.len()],
+                    buffers_for: (0, u64::MAX),
+                    cached_buffer_infos: Vec::new(),
+                    cached_accels: Vec::new(),
                     image_epoch: 0,
                     sampler_kinds,
                     buffers,
@@ -299,6 +302,9 @@ impl State {
                     params_layout,
                     units: vec![0; reflect.samplers.len()],
                     image_cache: vec![None; reflect.samplers.len()],
+                    buffers_for: (0, u64::MAX),
+                    cached_buffer_infos: Vec::new(),
+                    cached_accels: Vec::new(),
                     image_epoch: 0,
                     sampler_kinds: reflect.samplers.iter().map(|s| convert::sampler_kind(&s.ty)).collect(),
                     buffers,
@@ -755,50 +761,66 @@ impl State {
         let accel_count = p.reflect.accels.len();
         let layout = p.layout;
         let max_uniform = self.gpu.props.limits.max_uniform_buffer_range as u64;
-        // Scratch lists kept from draw to draw (no allocation per draw).
-        let mut buffer_infos = std::mem::take(&mut self.scratch_buffer_infos);
-        buffer_infos.clear();
-        for i in 0..block_count {
-            let b = self.programs[&program].buffers[i];
-            let bound = if b.storage { self.storage_buffers.get(&b.slot) } else { self.uniform_buffers.get(&b.slot) }.copied();
-            let found = bound.and_then(|(id, offset, size)| self.use_buffer(id).map(|(buf, total)| (buf, offset, size, total)));
-            let (buffer, offset, size, total) = match found {
-                Some(f) => f,
-                None => {
-                    let (buf, total) = self.use_buffer(self.dummy_buffer).unwrap_or_default();
-                    (buf, 0, total, total)
+        // The buffers and structures it reads, as worked out for this
+        // program earlier in the frame while no binding changed since
+        // (`buffer_epoch`); every draw of the frame's first marks them used.
+        let fresh = (self.buffer_epoch, self.serial);
+        let cached = self.programs.get_mut(&program).and_then(|p| (p.buffers_for == fresh).then(|| {
+            (std::mem::take(&mut p.cached_buffer_infos), std::mem::take(&mut p.cached_accels))
+        }));
+        let (buffer_infos, accels) = match cached {
+            Some(lists) => lists,
+            None => {
+                // Scratch lists kept from draw to draw (no allocation per draw).
+                let mut buffer_infos = std::mem::take(&mut self.scratch_buffer_infos);
+                buffer_infos.clear();
+                for i in 0..block_count {
+                    let b = self.programs[&program].buffers[i];
+                    let bound = if b.storage { self.storage_buffers.get(&b.slot) } else { self.uniform_buffers.get(&b.slot) }.copied();
+                    let found = bound.and_then(|(id, offset, size)| self.use_buffer(id).map(|(buf, total)| (buf, offset, size, total)));
+                    let (buffer, offset, size, total) = match found {
+                        Some(f) => f,
+                        None => {
+                            let (buf, total) = self.use_buffer(self.dummy_buffer).unwrap_or_default();
+                            (buf, 0, total, total)
+                        }
+                    };
+                    let mut range = (size.min(total.saturating_sub(offset))).max(4) as u64;
+                    if !b.storage {
+                        range = range.min(max_uniform);
+                    }
+                    buffer_infos.push((
+                        glsl::BUFFER_BINDING_BASE + b.slot,
+                        if b.storage { vk::DescriptorType::STORAGE_BUFFER } else { vk::DescriptorType::UNIFORM_BUFFER },
+                        vk::DescriptorBufferInfo { buffer, offset: offset as u64, range },
+                    ));
                 }
-            };
-            let mut range = (size.min(total.saturating_sub(offset))).max(4) as u64;
-            if !b.storage {
-                range = range.min(max_uniform);
-            }
-            buffer_infos.push((
-                glsl::BUFFER_BINDING_BASE + b.slot,
-                if b.storage { vk::DescriptorType::STORAGE_BUFFER } else { vk::DescriptorType::UNIFORM_BUFFER },
-                vk::DescriptorBufferInfo { buffer, offset: offset as u64, range },
-            ));
-        }
-        // The acceleration structures the program traces rays through: a
-        // draw without one bound would read nothing valid.
-        let mut accels = std::mem::take(&mut self.scratch_accels);
-        accels.clear();
-        for i in 0..accel_count {
-            let slot = self.programs[&program].reflect.accels[i];
-            // Nothing bound (the lit shaders while reflections are not ray
-            // traced, or before the scene's structure is built): the empty
-            // one, which such programs do not trace through.
-            let bound = self.bound_accels.get(&slot).and_then(|id| self.accels.get(id));
-            match bound.or_else(|| self.accels.get(&self.dummy_tlas)) {
-                Some(accel) => accels.push((glsl::ACCEL_BINDING_BASE + slot, [accel.handle])),
-                None => {
-                    self.scratch_buffer_infos = buffer_infos;
-                    self.scratch_accels = accels;
-                    self.warn_once(format!("a draw that traces rays without a scene bound at slot {slot} is skipped"));
-                    return false;
+                // The acceleration structures the program traces rays through: a
+                // draw without one bound would read nothing valid.
+                let mut accels = std::mem::take(&mut self.scratch_accels);
+                accels.clear();
+                for i in 0..accel_count {
+                    let slot = self.programs[&program].reflect.accels[i];
+                    // Nothing bound (the lit shaders while reflections are not ray
+                    // traced, or before the scene's structure is built): the empty
+                    // one, which such programs do not trace through.
+                    let bound = self.bound_accels.get(&slot).and_then(|id| self.accels.get(id));
+                    match bound.or_else(|| self.accels.get(&self.dummy_tlas)) {
+                        Some(accel) => accels.push((glsl::ACCEL_BINDING_BASE + slot, [accel.handle])),
+                        None => {
+                            self.scratch_buffer_infos = buffer_infos;
+                            self.scratch_accels = accels;
+                            self.warn_once(format!("a draw that traces rays without a scene bound at slot {slot} is skipped"));
+                            return false;
+                        }
+                    }
                 }
+                if let Some(p) = self.programs.get_mut(&program) {
+                    p.buffers_for = fresh;
+                }
+                (buffer_infos, accels)
             }
-        }
+        };
         // The same descriptors as pushed last, with the same layout: they
         // are still there.
         let mut key = std::mem::take(&mut self.scratch_push);
@@ -816,8 +838,7 @@ impl State {
         }
         if key == self.last_push {
             self.scratch_push = key;
-            self.scratch_buffer_infos = buffer_infos;
-            self.scratch_accels = accels;
+            self.keep_buffer_lists(program, buffer_infos, accels);
             return true;
         }
         self.scratch_push = std::mem::replace(&mut self.last_push, key);
@@ -867,9 +888,22 @@ impl State {
         drop(writes);
         drop(accel_writes);
         self.scratch_image_infos = image_infos;
-        self.scratch_buffer_infos = buffer_infos;
-        self.scratch_accels = accels;
+        self.keep_buffer_lists(program, buffer_infos, accels);
         true
+    }
+
+    /// Give `program` its buffer and structure lists back (see
+    /// `push_descriptors`).
+    fn keep_buffer_lists(
+        &mut self,
+        program: RawId,
+        buffer_infos: Vec<(u32, vk::DescriptorType, vk::DescriptorBufferInfo)>,
+        accels: Vec<(u32, [vk::AccelerationStructureKHR; 1])>,
+    ) {
+        if let Some(p) = self.programs.get_mut(&program) {
+            p.cached_buffer_infos = buffer_infos;
+            p.cached_accels = accels;
+        }
     }
 
     /// Upload the program's changed params blocks (and those not yet in

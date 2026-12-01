@@ -12,7 +12,8 @@
 //! [materials] [frames]` (defaults 530 10 24 300). Needs a display: the
 //! window is made hidden and never shown. Prints the scene's render time
 //! (the main thread's CPU per frame, `render_cpu_ms` in the editor) and the
-//! whole frame's, as median, mean and 95th percentile. `CITY_BENCH_SHOT=
+//! whole frame's, as median, mean and 95th percentile, and the render's
+//! CPU time on its thread (steadier on a busy machine). `CITY_BENCH_SHOT=
 //! file.png` saves the last frame.
 
 use ferrite::cgmath::{Matrix4, Point3, Vector3};
@@ -84,6 +85,15 @@ fn texture(seed: u32, size: u32, alpha_holes: bool) -> Texture {
     let t = Texture::new();
     t.load_material_map(size, size, data, true);
     t
+}
+
+/// Nanoseconds this thread ran on a CPU (`/proc/thread-self/schedstat`):
+/// what a frame's work cost, whatever else the machine was busy with.
+fn thread_cpu_ns() -> u64 {
+    std::fs::read_to_string("/proc/thread-self/schedstat")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|n| n.parse().ok()))
+        .unwrap_or(0)
 }
 
 fn main() {
@@ -210,6 +220,7 @@ fn main() {
     // begin_frame + end_frame: waiting for the GPU (and presenting).
     let mut wait_ms = Vec::new();
     let mut render_ms = Vec::new();
+    let mut render_cpu_ms = Vec::new();
     let mut frame_ms = Vec::new();
     let warmup = if stream > 0 { 0 } else { 30 };
     for frame in 0..frames + warmup {
@@ -231,9 +242,11 @@ fn main() {
             }
         }
         scene.update(1.0 / 60.0);
+        let cpu_start = thread_cpu_ns();
         let render_start = std::time::Instant::now();
         scene.render(&window);
         let render = render_start.elapsed();
+        let render_cpu = thread_cpu_ns().saturating_sub(cpu_start);
         gfx::end_pass();
         // The last frame as a picture (`CITY_BENCH_SHOT=file.png`), to
         // compare what is drawn before and after a change.
@@ -251,6 +264,7 @@ fn main() {
         window.swap_buffers();
         if frame >= warmup {
             render_ms.push(render.as_secs_f64() * 1000.0);
+            render_cpu_ms.push(render_cpu as f64 / 1e6);
             frame_ms.push(frame_start.elapsed().as_secs_f64() * 1000.0);
             wait_ms.push((begin + end).as_secs_f64() * 1000.0);
             if let Some(passes) = ferrite::core::renderer::profiler::pass_ms() {
@@ -269,6 +283,7 @@ fn main() {
     };
     let (rm, ra, r95) = stats(&mut render_ms);
     let (fm, fa, f95) = stats(&mut frame_ms);
+    let (cm, ca, c95) = stats(&mut render_cpu_ms);
     if gpu_frames > 0 {
         let passes: Vec<String> = gpu_sums
             .iter()
@@ -281,6 +296,7 @@ fn main() {
     let models = ferrite::core::view_frustum::ViewFrustum::counts()[2];
     let worst = render_ms.last().copied().unwrap_or(0.0);
     println!("scene.render ms: median {rm:.3} mean {ra:.3} p95 {r95:.3} max {worst:.3}");
+    println!("scene.render thread CPU ms: median {cm:.3} mean {ca:.3} p95 {c95:.3}");
     if !build_ms.is_empty() {
         let (bm, ba, b95) = stats(&mut build_ms);
         println!("houses made per frame ({stream}) ms: median {bm:.3} mean {ba:.3} p95 {b95:.3}");

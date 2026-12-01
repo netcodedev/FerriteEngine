@@ -300,6 +300,7 @@ impl State {
             self.global_barrier(cmd);
             let id = self.id();
             self.accels.insert(id, accel);
+        self.buffer_epoch += 1;
             return id;
         }
         // Built with the frame's other new structures in one go, at the
@@ -311,6 +312,7 @@ impl State {
         self.pending_blas.push(PendingBlas { geometries, ranges, flags, dst: accel.handle, scratch });
         let id = self.id();
         self.accels.insert(id, accel);
+        self.buffer_epoch += 1;
         id
     }
 
@@ -484,6 +486,7 @@ impl State {
             self.id()
         };
         self.accels.insert(id, accel);
+        self.buffer_epoch += 1;
         id
     }
 
