@@ -1149,10 +1149,14 @@ impl RayTracedShadows {
         bytes.clear();
         let (pending, albedo_pending) = SURFACES.with(|c| {
             let mut c = c.borrow_mut();
-            for record in &c.records {
-                for word in record {
-                    bytes.extend_from_slice(&word.to_le_bytes());
-                }
+            let words = c.records.as_flattened();
+            if cfg!(target_endian = "little") {
+                // SAFETY: u32 has no padding; any byte pattern is a u8.
+                bytes.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(words.as_ptr() as *const u8, std::mem::size_of_val(words))
+                });
+            } else {
+                bytes.extend(words.iter().flat_map(|w| w.to_le_bytes()));
             }
             c.records.clear();
             (std::mem::take(&mut c.pending), std::mem::take(&mut c.albedo_pending))

@@ -493,6 +493,7 @@ impl State {
             if olds.iter().all(|o| o == layout) {
                 continue;
             }
+            self.layout_epoch += 1;
             let barrier = |old: vk::ImageLayout, m: Range<u32>, l: Range<u32>| {
                 vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)

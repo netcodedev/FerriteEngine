@@ -372,7 +372,9 @@ impl State {
         let Some(block) = p.blocks.get_mut(param.block as usize) else {
             return;
         };
-        // Only a real change makes the block go up again.
+        // Only a real change makes the block go up again. Values whose
+        // floats lie side by side in the block (vectors, a matrix, an
+        // array of matrices) are compared and copied in one piece.
         let mut changed = false;
         let params = &mut block.data;
         let mut write = |offset: u32, bytes: &[u8]| {
@@ -383,28 +385,25 @@ impl State {
             }
         };
         let at = |i: u32| param.offset + (index + i) * param.stride;
-        let floats = |write: &mut dyn FnMut(u32, &[u8]), offset: u32, values: &[f32]| {
-            for (i, v) in values.iter().enumerate() {
-                write(offset + i as u32 * 4, &v.to_le_bytes());
-            }
-        };
         match value {
             UniformValue::Int(v) => match param.ty {
                 glsl::ScalarType::Bool => write(at(0), &((v != 0) as u32).to_le_bytes()),
                 _ => write(at(0), &v.to_le_bytes()),
             },
             UniformValue::Int2([a, b]) => {
-                write(at(0), &a.to_le_bytes());
-                write(at(0) + 4, &b.to_le_bytes());
+                let mut bytes = [0u8; 8];
+                bytes[..4].copy_from_slice(&a.to_le_bytes());
+                bytes[4..].copy_from_slice(&b.to_le_bytes());
+                write(at(0), &bytes);
             }
             UniformValue::Float(v) => match param.ty {
                 glsl::ScalarType::Bool => write(at(0), &((v != 0.0) as u32).to_le_bytes()),
                 _ => write(at(0), &v.to_le_bytes()),
             },
-            UniformValue::Float2(v) => floats(&mut write, at(0), &v),
-            UniformValue::Float3(v) => floats(&mut write, at(0), &v),
-            UniformValue::Float4(v) => floats(&mut write, at(0), &v),
-            UniformValue::Mat4(m) => floats(&mut write, at(0), m),
+            UniformValue::Float2(v) => write(at(0), f32_bytes(&v)),
+            UniformValue::Float3(v) => write(at(0), f32_bytes(&v)),
+            UniformValue::Float4(v) => write(at(0), f32_bytes(&v)),
+            UniformValue::Mat4(m) => write(at(0), f32_bytes(m)),
             UniformValue::Floats(values) => {
                 for (i, v) in values.iter().enumerate() {
                     if index + (i as u32) < param.count {
@@ -413,9 +412,12 @@ impl State {
                 }
             }
             UniformValue::Mat4s(ms) => {
-                for (i, m) in ms.iter().enumerate() {
-                    if index + (i as u32) < param.count {
-                        floats(&mut write, at(i as u32), m);
+                let n = ms.len().min(param.count.saturating_sub(index) as usize);
+                if param.stride == 64 {
+                    write(at(0), f32_bytes(ms[..n].as_flattened()));
+                } else {
+                    for (i, m) in ms[..n].iter().enumerate() {
+                        write(at(i as u32), f32_bytes(m));
                     }
                 }
             }
@@ -808,15 +810,14 @@ impl State {
             return true;
         }
         self.scratch_push = std::mem::replace(&mut self.last_push, key);
-        let image_infos: Vec<(u32, vk::DescriptorImageInfo)> = images
-            .iter()
-            .map(|&(binding, view, sampler, _)| {
-                (
-                    binding,
-                    vk::DescriptorImageInfo { sampler, image_view: view, image_layout: vk::ImageLayout::READ_ONLY_OPTIMAL },
-                )
-            })
-            .collect();
+        let mut image_infos = std::mem::take(&mut self.scratch_image_infos);
+        image_infos.clear();
+        image_infos.extend(images.iter().map(|&(binding, view, sampler, _)| {
+            (
+                binding,
+                vk::DescriptorImageInfo { sampler, image_view: view, image_layout: vk::ImageLayout::READ_ONLY_OPTIMAL },
+            )
+        }));
         let mut writes = Vec::with_capacity(image_infos.len() + buffer_infos.len() + accels.len());
         for (binding, info) in &image_infos {
             writes.push(
@@ -854,6 +855,7 @@ impl State {
         }
         drop(writes);
         drop(accel_writes);
+        self.scratch_image_infos = image_infos;
         self.scratch_buffer_infos = buffer_infos;
         self.scratch_accels = accels;
         true
@@ -956,4 +958,11 @@ impl State {
         }
         true
     }
+}
+
+/// The bytes of `values` as the GPU reads them (little-endian `f32`s).
+fn f32_bytes(values: &[f32]) -> &[u8] {
+    const _: () = assert!(cfg!(target_endian = "little"), "uniform values are written as they lie in memory");
+    // SAFETY: f32 has no padding and any byte pattern is a valid u8.
+    unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values)) }
 }

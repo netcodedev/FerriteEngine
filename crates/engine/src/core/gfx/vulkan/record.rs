@@ -65,6 +65,7 @@ impl State {
         if self.rendering {
             unsafe { self.gpu.device.cmd_end_rendering(self.cmd()) };
             self.rendering = false;
+            self.ready_epoch = u64::MAX;
         }
     }
 
@@ -82,6 +83,7 @@ impl State {
             }
             unsafe { self.gpu.device.cmd_end_rendering(self.cmd()) };
             self.rendering = false;
+            self.ready_epoch = u64::MAX;
         }
         self.begin_rendering(sampled)
     }
@@ -179,6 +181,7 @@ impl State {
             p.depth = Load::Keep;
         }
         self.rendering = true;
+        self.ready_epoch = u64::MAX;
         self.rendering_key = (formats, depth_format, stencil, samples);
         self.render_extent = extent;
         self.render_layers = layer_count;
@@ -309,16 +312,25 @@ impl State {
         }
         let mut images = std::mem::take(&mut self.scratch_images);
         self.sampler_bindings(program, &mut images);
-        let mut sampled = std::mem::take(&mut self.scratch_sampled);
-        sampled.clear();
-        sampled.extend(images.iter().map(|i| i.3));
-        sampled.sort_unstable();
-        sampled.dedup();
-        let ready = self.ensure_rendering(&sampled);
-        self.scratch_sampled = sampled;
-        if !ready {
-            self.scratch_images = images;
-            return;
+        // The same textures as the last draw that found them readable in
+        // this rendering, and no layout changed since: still so.
+        let known = self.rendering && self.ready_epoch == self.layout_epoch && self.ready_images == images;
+        if !known {
+            let mut sampled = std::mem::take(&mut self.scratch_sampled);
+            sampled.clear();
+            sampled.extend(images.iter().map(|i| i.3));
+            sampled.sort_unstable();
+            sampled.dedup();
+            let ready = self.ensure_rendering(&sampled);
+            self.scratch_sampled = sampled;
+            if !ready {
+                self.scratch_images = images;
+                self.ready_epoch = u64::MAX;
+                return;
+            }
+            self.ready_images.clear();
+            self.ready_images.extend_from_slice(&images);
+            self.ready_epoch = self.layout_epoch;
         }
         let line = self.line;
         let Some(pipeline) = self.vk_pipeline(program, &desc, line) else {

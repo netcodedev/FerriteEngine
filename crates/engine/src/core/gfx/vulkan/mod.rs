@@ -316,7 +316,15 @@ struct State {
     scratch_sampled: Vec<RawId>,
     scratch_push: Vec<u64>,
     scratch_buffer_infos: Vec<(u32, vk::DescriptorType, vk::DescriptorBufferInfo)>,
+    scratch_image_infos: Vec<(u32, vk::DescriptorImageInfo)>,
     scratch_accels: Vec<(u32, [vk::AccelerationStructureKHR; 1])>,
+    /// Goes up with every layout change of a texture (`transition`).
+    layout_epoch: u64,
+    /// The sampler bindings of the last draw that found them all readable
+    /// inside the rendering going on, and `layout_epoch` then: a draw with
+    /// the same ones needs no check (see `draw_with`).
+    ready_images: Vec<ImageBinding>,
+    ready_epoch: u64,
     /// What was pushed last (layout and descriptors, see
     /// `push_descriptors`): an identical push is left out.
     last_push: Vec<u64>,
@@ -702,7 +710,11 @@ pub(super) fn create(
         scratch_images: Vec::new(),
         scratch_sampled: Vec::new(),
         scratch_push: Vec::new(),
+        layout_epoch: 0,
+        ready_images: Vec::new(),
+        ready_epoch: u64::MAX,
         scratch_buffer_infos: Vec::new(),
+        scratch_image_infos: Vec::new(),
         scratch_accels: Vec::new(),
         last_push: Vec::new(),
         params_sets: FxHashMap::default(),
