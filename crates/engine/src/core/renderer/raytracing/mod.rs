@@ -445,6 +445,20 @@ impl Surfaces {
         opacity: Option<(&Texture, u32, f32, [f32; 3])>,
         albedo: Option<&Texture>,
     ) -> u32 {
+        self.finish_as(record, opacity, albedo, true)
+    }
+
+    /// `finish`; `shared`: an identical record given before this frame is
+    /// reused (meshes drawn as many instances), else the record is added
+    /// as it is (a prepared mesh, whose own record is unique to it: no
+    /// hashing of a hundred bytes per mesh per frame).
+    fn finish_as(
+        &mut self,
+        record: &SurfaceRecord,
+        opacity: Option<(&Texture, u32, f32, [f32; 3])>,
+        albedo: Option<&Texture>,
+        shared: bool,
+    ) -> u32 {
         let frame = FRAME.with(Cell::get);
         let mut record = *record;
         // The opacity texture's layer, when the rays can test it (else the
@@ -475,15 +489,19 @@ impl Surfaces {
                 }
             }
         }
-        if let Some(&index) = self.by_key.get(&record) {
-            return index;
+        if shared {
+            if let Some(&index) = self.by_key.get(&record) {
+                return index;
+            }
         }
         let index = self.records.len() as u32;
         if index >= NO_RECORD {
             return NO_RECORD;
         }
         self.records.push(record);
-        self.by_key.insert(record, index);
+        if shared {
+            self.by_key.insert(record, index);
+        }
         index
     }
 }
@@ -562,6 +580,9 @@ pub struct PreparedMesh {
     template: Option<SurfaceRecord>,
     opacity: Option<(Texture, u32, f32, [f32; 3])>,
     albedo: Option<Texture>,
+    /// The frame it was last added in and its record's index then (a mesh
+    /// placed several times in a frame shares one record).
+    added: Cell<(u64, u32)>,
 }
 
 /// `geometry` looking like `look` (cut out by `cutout`), prepared to be
@@ -583,7 +604,7 @@ pub fn prepare_mesh(geometry: BlasGeometry, cutout: Option<Cutout>, look: &Look)
         (Some(t), Some(texture)) if t.albedo => Some(texture.share()),
         _ => None,
     };
-    Some(PreparedMesh { blas, mask, template: template.map(|t| t.record), opacity, albedo })
+    Some(PreparedMesh { blas, mask, template: template.map(|t| t.record), opacity, albedo, added: Cell::new((0, NO_RECORD)) })
 }
 
 /// A prepared mesh placed at `transform` in this frame's scene.
@@ -591,15 +612,22 @@ pub fn add_prepared(mesh: &PreparedMesh, transform: &Matrix4<f32>) {
     if !collecting() {
         return;
     }
-    let custom = match &mesh.template {
-        Some(record) => SURFACES.with(|c| {
-            c.borrow_mut().finish(
-                record,
-                mesh.opacity.as_ref().map(|(t, channel, cutoff, wind)| (t, *channel, *cutoff, *wind)),
-                mesh.albedo.as_ref(),
-            )
-        }),
-        None => NO_RECORD,
+    let frame = FRAME.with(Cell::get);
+    let custom = match (&mesh.template, mesh.added.get()) {
+        (Some(_), (at, index)) if at == frame => index,
+        (Some(record), _) => {
+            let index = SURFACES.with(|c| {
+                c.borrow_mut().finish_as(
+                    record,
+                    mesh.opacity.as_ref().map(|(t, channel, cutoff, wind)| (t, *channel, *cutoff, *wind)),
+                    mesh.albedo.as_ref(),
+                    false,
+                )
+            });
+            mesh.added.set((frame, index));
+            index
+        }
+        (None, _) => NO_RECORD,
     };
     let columns: [[f32; 4]; 4] = (*transform).into();
     INSTANCES.with(|instances| {

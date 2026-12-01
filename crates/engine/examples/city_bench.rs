@@ -94,11 +94,13 @@ fn main() {
     let frames = args.get(3).copied().unwrap_or(300);
 
     let mut window = Window::new(1280, 720, "city bench");
+    // `CITY_BENCH_RT=0`: shadow maps and SSAO instead of ray tracing.
+    let rt = std::env::var("CITY_BENCH_RT").map_or(true, |v| v != "0");
     for (key, value) in [
         ("display.vsync", SettingValue::Toggle(false)),
-        ("shadows.raytraced", SettingValue::Toggle(true)),
-        ("shadows.raytraced_lights", SettingValue::Toggle(true)),
-        ("effects.ao", SettingValue::Choice("RT-AO".into())),
+        ("shadows.raytraced", SettingValue::Toggle(rt)),
+        ("shadows.raytraced_lights", SettingValue::Toggle(rt)),
+        ("effects.ao", SettingValue::Choice(if rt { "RT-AO" } else { "SSAO" }.into())),
     ] {
         if let Err(e) = graphics::set(key, value.clone()) {
             eprintln!("setting {key}: {e}");
