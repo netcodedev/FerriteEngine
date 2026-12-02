@@ -372,4 +372,23 @@ mod tests {
         assert!((now_w - now.w).abs() < 1e-2 * now.w, "{now_w} {}", now.w);
         assert!((p.w * now_w - before.w).abs() < 1e-2 * before.w);
     }
+
+    #[test]
+    fn relative_views_reproject_through_the_eyes_move() {
+        // Camera-relative views 7 km out, each around its own eye.
+        let view = |eye: Point3<f32>| {
+            let relative = cgmath::perspective(cgmath::Deg(60.0f32), 16.0 / 9.0, 0.1, 20_000.0)
+                * Matrix4::look_to_rh(Point3::new(0.0, 0.0, 0.0), cgmath::Vector3::new(0.0, 0.0, -1.0), cgmath::Vector3::unit_y());
+            CameraView { world: camera(eye), relative, origin: eye }
+        };
+        let previous = view(Point3::new(-2692.1, 222.21, 6618.78));
+        let current = view(Point3::new(-2691.6, 222.21, 6618.78));
+        let world = Point3::new(-2689.0f32, 221.0, 6598.0);
+        let now = current.relative * (world - current.origin).extend(1.0);
+        let ndc = Vector4::new(now.x / now.w, now.y / now.w, now.z / now.w, 1.0);
+        let before = previous.relative * (world - previous.origin).extend(1.0);
+        let p = reprojection_relative(&current, &previous) * ndc;
+        assert!((p.x / p.w - before.x / before.w).abs() < 1e-5, "{p:?} {before:?}");
+        assert!((p.y / p.w - before.y / before.w).abs() < 1e-5);
+    }
 }
