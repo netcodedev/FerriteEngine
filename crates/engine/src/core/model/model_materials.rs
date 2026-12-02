@@ -241,6 +241,42 @@ pub(crate) fn gltf_factors(material: &russimp_ng::material::Material) -> Option<
     })
 }
 
+/// What a glTF material's map in `slot` holds for Standard PBR, whose data
+/// maps are read by their red channel: glTF packs roughness into the green
+/// and metalness into the blue channel of one `metallicRoughnessTexture`
+/// (the red one is free, often the occlusion) and scales both by the
+/// material's factors. assimp hands that one map out as both `Metalness`
+/// and `Roughness`; taken as it was, every glTF material with such a map
+/// was as metallic as its red channel says: the LOLIPOP trees (occlusion
+/// or plain white there) were drawn near black (2026-12-02).
+///
+/// `Some((channel, factor))` for those two slots of a glTF material
+/// (`factors` from `gltf_factors`), else `None` (the map is used as is).
+pub(crate) fn gltf_data_channel(slot: &TextureType, factors: Option<GltfFactors>) -> Option<(usize, f32)> {
+    let factors = factors?;
+    match slot {
+        TextureType::Metalness => Some((2, factors.metallic)),
+        TextureType::Roughness => Some((1, factors.roughness)),
+        _ => None,
+    }
+}
+
+/// The map Standard PBR reads for a glTF data map (see `gltf_data_channel`):
+/// `channel` of `image` times `factor`, in every colour channel.
+pub(crate) fn gltf_data_map(
+    image: crate::core::renderer::texture::decode::Image,
+    channel: usize,
+    factor: f32,
+) -> crate::core::renderer::texture::decode::Image {
+    let mut rgba = image.into_rgba();
+    let factor = factor.clamp(0.0, 1.0);
+    for pixel in rgba.pixels_mut() {
+        let v = (pixel.0[channel] as f32 * factor).round() as u8;
+        pixel.0 = [v, v, v, 255];
+    }
+    crate::core::renderer::texture::decode::Image::Rgba(rgba)
+}
+
 /// Linear colour to sRGB, each channel 0 to 1.
 pub fn linear_to_srgb(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
@@ -274,18 +310,43 @@ pub(super) fn map_texture_type(map: MaterialMap) -> TextureType {
 
 /// A map texture made from a file: the file (as on disk), its colour space,
 /// whether it was inverted (gloss into roughness) and the opacity map put
-/// into its alpha.
+/// into its alpha, or the one channel taken of a glTF data map (channel,
+/// factor's bits; see `gltf_data_channel`).
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct MapKey {
     path: std::path::PathBuf,
     srgb: bool,
     inverted: bool,
     opacity: Option<std::path::PathBuf>,
+    channel: Option<(usize, u32)>,
 }
 
 impl MapKey {
     pub(super) fn new(path: &std::path::Path, srgb: bool) -> Self {
-        Self { path: canonical(path), srgb, inverted: false, opacity: None }
+        Self { path: canonical(path), srgb, inverted: false, opacity: None, channel: None }
+    }
+
+    /// The key of `channel` (with its factor) of the file's pixels.
+    pub(super) fn with_channel(self, channel: Option<(usize, f32)>) -> Self {
+        Self { channel: channel.map(|(c, f)| (c, f.to_bits())), ..self }
+    }
+}
+
+/// Upload a glTF material's map for `slot`, its data channel taken out
+/// first where `gltf_data_channel` says (a factor of 0 makes a 1 x 1 map:
+/// every pixel would be 0).
+pub(super) fn upload_gltf_aware(
+    image: crate::core::renderer::texture::decode::Image,
+    slot: &TextureType,
+    channel: Option<(usize, f32)>,
+) -> Texture {
+    match channel {
+        None => upload_map(image, slot),
+        Some((_, factor)) if factor <= 0.0 => {
+            let black = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
+            upload_map(crate::core::renderer::texture::decode::Image::Rgba(black), slot)
+        }
+        Some((channel, factor)) => upload_map(gltf_data_map(image, channel, factor), slot),
     }
 }
 
@@ -531,6 +592,52 @@ mod tests {
         std::fs::write(&obj, "mtllib box.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl red\nf 1 2 3\n").unwrap();
         let scene = Scene::from_file(obj.to_str().unwrap(), vec![PostProcess::Triangulate]).unwrap();
         assert!(scene.materials.iter().all(|m| gltf_factors(m).is_none()));
+    }
+
+    /// The LOLIPOP trees (2026-12-02): a glTF `metallicRoughnessTexture`
+    /// whose red channel is the occlusion (or white) and whose material
+    /// says `metallicFactor: 0` was drawn fully metallic, near black.
+    #[test]
+    fn a_gltf_metallic_roughness_map_gives_its_blue_and_green_channels_times_the_factors() {
+        use super::{gltf_data_channel, gltf_data_map};
+        use crate::core::renderer::texture::decode::Image;
+        use russimp_ng::material::TextureType;
+
+        let temp = TempDir::new("gltf-metallic-roughness");
+        let file = temp.0.join("tree.gltf");
+        test_models::write_gltf(&file, &[("tree", &[])], Some("orm.png"));
+        let text = std::fs::read_to_string(&file).unwrap().replace(
+            r#""pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}"#,
+            r#""pbrMetallicRoughness": {"metallicRoughnessTexture": {"index": 0}, "metallicFactor": 0.0, "roughnessFactor": 0.5}"#,
+        );
+        std::fs::write(&file, text).unwrap();
+        // Occlusion 255 in red, roughness 200 in green, metalness 255 in blue.
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 200, 255, 255])).save(temp.0.join("orm.png")).unwrap();
+
+        let scene = Scene::from_file(file.to_str().unwrap(), vec![PostProcess::Triangulate]).unwrap();
+        let material = &scene.materials[0];
+        // assimp hands the one map out as both (which `Model::init` reads).
+        let file_of = |slot: TextureType| {
+            material.properties.iter().find_map(|p| match (&p.data, p.key == "$tex.file" && p.semantic == slot) {
+                (russimp_ng::material::PropertyTypeInfo::String(s), true) => Some(s.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(file_of(TextureType::Metalness).as_deref(), Some("orm.png"));
+        assert_eq!(file_of(TextureType::Roughness).as_deref(), Some("orm.png"));
+
+        let factors = gltf_factors(material);
+        let metal = gltf_data_channel(&TextureType::Metalness, factors).expect("a glTF data map");
+        let rough = gltf_data_channel(&TextureType::Roughness, factors).expect("a glTF data map");
+        assert_eq!(metal, (2, 0.0));
+        assert_eq!(rough, (1, 0.5));
+        let pixels = || Image::Rgba(image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 200, 255, 255])));
+        // Standard PBR reads the red channel.
+        assert_eq!(gltf_data_map(pixels(), metal.0, metal.1).into_rgba().get_pixel(0, 0).0[0], 0);
+        assert_eq!(gltf_data_map(pixels(), rough.0, rough.1).into_rgba().get_pixel(0, 0).0[0], 100);
+        // Other slots and other formats: as they are.
+        assert_eq!(gltf_data_channel(&TextureType::Diffuse, factors), None);
+        assert_eq!(gltf_data_channel(&TextureType::Metalness, None), None);
     }
 
     #[test]

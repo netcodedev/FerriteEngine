@@ -29,8 +29,8 @@ use crate::core::{
 use super::{
     RayMesh, RayMeshKey,
     model_materials::{
-        canonical_slot, forget_predecoded, map_texture_type, maps_by_name, offer_predecoded, read_image, shared_map, MapKey,
-        texture_candidates, upload_map,
+        canonical_slot, forget_predecoded, gltf_data_channel, gltf_factors, map_texture_type, maps_by_name, offer_predecoded,
+        read_image, shared_map, texture_candidates, upload_gltf_aware, MapKey,
     },
     Model, ModelBuilder, ModelMesh, ModelMeshVertex,
 };
@@ -196,7 +196,7 @@ impl Model {
         self.map_textures.clear();
         // Texture files by path and colour space, as uploaded: materials
         // often share one (an atlas), which is then read and uploaded once.
-        let mut loaded: HashMap<(String, bool), usize> = HashMap::new();
+        let mut loaded: HashMap<(String, bool, Option<(usize, u32)>), usize> = HashMap::new();
         // Every image the materials below will read, decoded on all cores
         // first: one after the other on this thread, a scene's maps held
         // the editor for seconds.
@@ -209,6 +209,9 @@ impl Model {
         };
         for (material_index, material) in materials.iter().enumerate() {
             let mut per_material: HashMap<TextureType, std::rc::Rc<Texture>> = HashMap::new();
+            // glTF packs roughness and metalness into one map's green and
+            // blue channels (see `gltf_data_channel`).
+            let gltf = gltf_factors(material);
 
             // 1) Embedded textures — russimp populates `material.textures` only
             //    for these. Each entry's `data` holds the encoded image bytes.
@@ -221,7 +224,8 @@ impl Model {
                 if let DataContent::Bytes(_) = &tex.data {
                     match embedded_images.remove(&(material_index, slot.clone())) {
                         Some(Ok(image)) => {
-                            per_material.insert(slot.clone(), std::rc::Rc::new(upload_map(image, &slot)));
+                            let channel = gltf_data_channel(&slot, gltf);
+                            per_material.insert(slot.clone(), std::rc::Rc::new(upload_gltf_aware(image, &slot, channel)));
                         }
                         Some(Err(e)) => log::warn!("model: embedded texture unreadable: {e}"),
                         None => {}
@@ -250,6 +254,7 @@ impl Model {
                     raw_path,
                     &self.model_dir,
                     &slot,
+                    gltf_data_channel(&slot, gltf),
                     &mut loaded,
                     &mut self.shared_textures,
                 ) {
@@ -387,12 +392,13 @@ impl Model {
         raw_path: &str,
         model_dir: &str,
         slot: &TextureType,
-        loaded: &mut HashMap<(String, bool), usize>,
+        channel: Option<(usize, f32)>,
+        loaded: &mut HashMap<(String, bool, Option<(usize, u32)>), usize>,
         owners: &mut Vec<std::rc::Rc<Texture>>,
     ) -> Option<std::rc::Rc<Texture>> {
         let srgb = *slot == TextureType::Diffuse;
         texture_candidates(raw_path, model_dir).into_iter().find_map(|candidate| {
-            let key = (candidate, srgb);
+            let key = (candidate, srgb, channel.map(|(c, f)| (c, f.to_bits())));
             if let Some(&index) = loaded.get(&key) {
                 return Some(owners[index].clone());
             }
@@ -401,7 +407,9 @@ impl Model {
                 return None;
             }
             // Shared with the other models using this file (see `shared_map`).
-            let texture = shared_map(MapKey::new(path, srgb), || read_image(path).map(|image| upload_map(image, slot)))?;
+            let texture = shared_map(MapKey::new(path, srgb).with_channel(channel), || {
+                read_image(path).map(|image| upload_gltf_aware(image, slot, channel))
+            })?;
             loaded.insert(key, owners.len());
             owners.push(texture.clone());
             Some(texture)
