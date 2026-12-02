@@ -154,6 +154,11 @@ pub fn apply(shader: &Shader, world: &Matrix4<f32>) {
 
 /// Set `viewProjection` and `cameraOrigin` of the bound `shader` to `view`.
 pub fn apply_view(shader: &Shader, view: &CameraView) {
+    // The uniforms stay set on the program: the same view again (every
+    // model of a pass) needs no setting.
+    if !shader.note_view(view) {
+        return;
+    }
     shader.set_uniform_mat4("viewProjection", &view.relative);
     let o = view.origin;
     shader.set_uniform_3f("cameraOrigin", o.x, o.y, o.z);

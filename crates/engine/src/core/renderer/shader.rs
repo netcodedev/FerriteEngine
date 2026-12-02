@@ -6,6 +6,9 @@ use crate::core::gfx::{self, PipelineDesc, StepMode, VertexFormat, VertexLayout}
 /// see docs/render-backends.md); the program itself is a `gfx::Program`.
 pub struct Shader {
     program: gfx::Program,
+    /// The view `camera_relative::apply_view` last set (the uniforms stay
+    /// set on the program, so the same view needs no setting again).
+    view: std::cell::Cell<Option<super::camera_relative::CameraView>>,
 }
 
 /// Vertices and (optionally) indices on the GPU, drawn with one layout.
@@ -32,6 +35,7 @@ impl Shader {
         Shader {
             program: gfx::Program::labelled(vertex_source, fragment_source, &label)
                 .unwrap_or_else(gfx::Program::empty),
+            view: std::cell::Cell::new(None),
         }
     }
 
@@ -42,6 +46,15 @@ impl Shader {
 
     pub fn program(&self) -> &gfx::Program {
         &self.program
+    }
+
+    /// Note `view` as the one set now; false when it was already.
+    pub(crate) fn note_view(&self, view: &super::camera_relative::CameraView) -> bool {
+        if self.view.get().as_ref() == Some(view) {
+            return false;
+        }
+        self.view.set(Some(*view));
+        true
     }
 
     /// This program with `desc`'s fixed-function state.
