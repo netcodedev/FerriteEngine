@@ -4,10 +4,9 @@ layout (location = 1) in vec3 normal;
 layout (location = 2) in vec2 texCoords;
 layout (location = 7) in uint vertexColor;
 
-uniform mat4 viewProjection;
 
 void main() {
-    gl_Position = viewProjection * vec4(position, 1.0);
+    gl_Position = clipFromWorld(position);
     Normal = normal;
     WorldPos = position;
     TexCoords = texCoords;

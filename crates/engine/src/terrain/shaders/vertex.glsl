@@ -21,7 +21,6 @@ out vec4 Data2;
 out vec4 Data3;
 
 uniform mat4 model;
-uniform mat4 viewProjection;
 // The horizon (see `terrain::horizon`) lies `horizon::SINK` metres under
 // the ground it samples, so the chunks' edges (their skirts) stand over it
 // where they meet; where the chunks are loaded it is left out (see
@@ -43,7 +42,7 @@ invariant gl_Position;
 void main()
 {
     vec4 worldPosition = vec4(sinkHorizon((model * vec4(position, 1.0)).xyz), 1.0);
-    gl_Position = viewProjection * worldPosition;
+    gl_Position = clipFromWorld(worldPosition.xyz);
     Normal = normalize(transpose(inverse(mat3(model))) * normals);
     WorldPos = worldPosition.xyz;
     GroundColor = groundColor;

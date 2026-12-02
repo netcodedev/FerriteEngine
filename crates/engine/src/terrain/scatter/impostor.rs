@@ -107,7 +107,11 @@ pub(super) fn bake(variant: &ModelVariant) -> Impostor {
             };
             let shader = material.program(Pipeline::ImpostorBake);
             gfx::set_pipeline(shader.pipeline(&desc));
-            shader.set_uniform_mat4("viewProjection", &(projection * view));
+            // Around the world's origin, where the model stands: as before.
+            crate::core::renderer::camera_relative::apply_view(
+                &shader,
+                &crate::core::renderer::camera_relative::CameraView::absolute(projection * view),
+            );
             shader.set_uniform_3f("cameraPosition", eye.x, eye.y, eye.z);
             material.bind(&shader);
             sub.bind();

@@ -13,6 +13,7 @@ use crate::core::{
     },
     physics::{collider_debug, physics_engine::PhysicsEngine, rigidbody::RigidBody},
     renderer::{
+        camera_relative,
         framebuffer::{CascadedShadowMap, ShadowFrameBuffer},
         line::{Line, LineRenderer},
         plane::PlaneRenderer,
@@ -673,7 +674,15 @@ impl Scene {
         // Every pass of the frame sways models by the same clock.
         crate::core::material::wind::set_clock(crate::core::renderer::weather::seconds());
         profiler::begin_frame();
+        // Every pass draws relative to the camera's eye (see
+        // `camera_relative`): the camera's own view exactly, the others
+        // (shadow cascades, lamp faces, weather maps) derived around it.
+        if let Some(camera) = self.get_active_camera() {
+            camera_relative::begin_scene(camera.get_camera().get_eye_position());
+            camera_relative::register(camera.relative_view());
+        }
         self.render_passes_lit(window);
+        camera_relative::end_scene();
         profiler::end_frame();
         // Whatever draws after the scene (previews, ...) has lights of its
         // own, if any: not the scene's grid.
@@ -785,7 +794,8 @@ impl Scene {
         self.ray_traced_light_shadows_origin.set(None);
         self.ray_traced_reflections.set(false);
         if let Some(camera) = self.get_active_camera() {
-            let view_projection = camera.get_view_projection();
+            let camera_view = camera.relative_view();
+            let view_projection = camera_view.world;
             // The camera's passes cull against its view (or the one culling
             // is frozen at, see `ViewFrustum::set_frozen`).
             ViewFrustum::begin_view(view_projection);
@@ -802,8 +812,11 @@ impl Scene {
             let hdr = hdr.get_or_insert_with(Hdr::new);
             profiler::mark(Pass::DepthPrepass);
             hdr.begin();
-            // With TAA the view is drawn with a sub-pixel jitter.
-            let view_projection = hdr.view_projection(view_projection);
+            // With TAA the view is drawn with a sub-pixel jitter (both of
+            // its forms, see `camera_relative`).
+            let camera_view = hdr.view_projection(camera_view);
+            camera_relative::register(camera_view);
+            let view_projection = camera_view.world;
 
             // Ambient occlusion — the opaque scene's depth from the camera,
             // and from it the occlusion the lit shaders darken their ambient

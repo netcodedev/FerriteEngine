@@ -17,6 +17,7 @@ pub mod motion;
 
 use cgmath::{Matrix4, SquareMatrix};
 
+use super::camera_relative::CameraView;
 use super::shader::Shader;
 use crate::core::gfx::{self, Format, SamplerDesc, TextureDesc};
 
@@ -59,11 +60,6 @@ pub fn jitter_offset(frame: u64, width: i32, height: i32) -> (f32, f32) {
     (x * 2.0 / width.max(1) as f32, y * 2.0 / height.max(1) as f32)
 }
 
-/// `view_projection` shifted by `offset` (NDC) on the screen.
-pub fn jittered(view_projection: &Matrix4<f32>, offset: (f32, f32)) -> Matrix4<f32> {
-    Matrix4::from_translation(cgmath::Vector3::new(offset.0, offset.1, 0.0)) * view_projection
-}
-
 /// The matrix `velocity.glsl` takes this frame's NDC to the last frame's
 /// clip space with. Worked out in f64: the two matrices are nearly the
 /// same, and their product is close to the identity, which f32 keeps
@@ -74,6 +70,20 @@ pub fn reprojection(current: &Matrix4<f32>, previous: &Matrix4<f32>) -> Matrix4<
     let previous: Matrix4<f64> = previous.cast().expect("f32 fits f64");
     match current.invert() {
         Some(inverse) => (previous * inverse).cast().expect("f64 fits f32"),
+        None => Matrix4::identity(),
+    }
+}
+
+/// `reprojection` for camera-relative views (see `camera_relative`): this
+/// frame's NDC to the last frame's clip space, through the eye's move
+/// since, all in f64. The depth it is applied to was drawn relative to
+/// `current.origin`.
+pub fn reprojection_relative(current: &CameraView, previous: &CameraView) -> Matrix4<f32> {
+    let now: Matrix4<f64> = current.relative.cast().expect("f32 fits f64");
+    let before: Matrix4<f64> = previous.relative.cast().expect("f32 fits f64");
+    let moved = current.origin.cast::<f64>().expect("f32 fits f64") - previous.origin.cast::<f64>().expect("f32 fits f64");
+    match now.invert() {
+        Some(inverse) => (before * Matrix4::from_translation(moved) * inverse).cast().expect("f64 fits f32"),
         None => Matrix4::identity(),
     }
 }
@@ -144,12 +154,12 @@ pub struct Taa {
     velocity_shader: Shader,
     resolve_shader: Shader,
     frame: u64,
-    /// The camera's view-projection this frame and the one before, both
-    /// without jitter.
-    view_projection: Option<Matrix4<f32>>,
-    previous: Option<Matrix4<f32>>,
-    /// This frame's view-projection with the jitter.
-    jittered: Matrix4<f32>,
+    /// The camera's view this frame and the one before, both without
+    /// jitter.
+    view: Option<CameraView>,
+    previous: Option<CameraView>,
+    /// This frame's view with the jitter.
+    jittered: CameraView,
     /// The history last written.
     newest: usize,
     /// The newest history holds a frame of this view (not after a resize
@@ -164,9 +174,9 @@ impl Taa {
             velocity_shader: Shader::new(vertex, include_str!("velocity.glsl")),
             resolve_shader: Shader::new(vertex, include_str!("resolve.glsl")),
             frame: 0,
-            view_projection: None,
+            view: None,
             previous: None,
-            jittered: Matrix4::identity(),
+            jittered: CameraView::absolute(Matrix4::identity()),
             newest: 0,
             history_valid: false,
         }
@@ -181,18 +191,18 @@ impl Taa {
     /// This frame's camera (without jitter); returns it with this frame's
     /// jitter for a view of `width` × `height`, which is what the scene is
     /// drawn with.
-    pub fn begin_frame(&mut self, view_projection: Matrix4<f32>, width: i32, height: i32) -> Matrix4<f32> {
+    pub fn begin_frame(&mut self, view: CameraView, width: i32, height: i32) -> CameraView {
         self.frame = self.frame.wrapping_add(1);
-        self.previous = self.view_projection.or(Some(view_projection));
-        self.view_projection = Some(view_projection);
-        self.jittered = jittered(&view_projection, jitter_offset(self.frame, width, height));
+        self.previous = self.view.or(Some(view));
+        self.view = Some(view);
+        self.jittered = view.jittered(jitter_offset(self.frame, width, height));
         self.jittered
     }
 
-    /// The view-projections of this frame and the frame before (without
-    /// jitter), once `begin_frame` was called.
-    pub fn cameras(&self) -> Option<(Matrix4<f32>, Matrix4<f32>)> {
-        Some((self.view_projection?, self.previous?))
+    /// The views of this frame and the frame before (without jitter), once
+    /// `begin_frame` was called.
+    pub fn cameras(&self) -> Option<(CameraView, CameraView)> {
+        Some((self.view?, self.previous?))
     }
 
     /// The motion vectors into `targets.velocity`: the camera's, from
@@ -210,7 +220,7 @@ impl Taa {
         gfx::bind_texture(DEPTH_UNIT, depth, &SamplerDesc::NEAREST_CLAMP);
         shader.set_uniform_1i("sceneDepth", DEPTH_UNIT as i32);
         let (reprojection, inverse_w) = match self.cameras() {
-            Some((current, previous)) => (reprojection(&current, &previous), inverse_w(&current)),
+            Some((current, previous)) => (reprojection_relative(&current, &previous), inverse_w(&current.relative)),
             None => (Matrix4::identity(), [0.0, 0.0, 0.0, 1.0]),
         };
         shader.set_uniform_mat4("reprojection", &reprojection);

@@ -607,7 +607,7 @@ impl Model {
                     let eye = lighting.camera_position;
                     shader.set_uniform_3f("cameraPosition", eye.x, eye.y, eye.z);
                 }
-                shader.set_uniform_mat4("viewProjection", camera_projection);
+                crate::core::renderer::camera_relative::apply(shader, camera_projection);
                 wind::apply(shader, 1.0);
             }
             if mesh.root_bone.is_some() {

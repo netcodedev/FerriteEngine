@@ -10,7 +10,6 @@ layout (location = 4) in vec4 weights;
 layout (location = 5) in uint vertexColor;
 
 uniform mat4 model;
-uniform mat4 viewProjection;
 uniform mat4 boneTransforms[MAX_BONES];
 // The depth-only program (`depth_pass`) runs this shader too; the shading
 // pass tests LEQUAL against the prepass' depth.
@@ -43,7 +42,7 @@ void main()
     i.pivot = (model * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
     i.tint = vec3(1.0);
     worldPosition.xyz += materialWorldOffset(i);
-    gl_Position = viewProjection * worldPosition;
+    gl_Position = clipFromWorld(worldPosition.xyz);
     WorldPos = worldPosition.xyz;
     TexCoords = texCoords;
     VertexColor = i.color;

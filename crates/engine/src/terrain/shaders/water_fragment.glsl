@@ -29,7 +29,8 @@ uniform int hasScene;
 // 1: the scene reflected by marching it in screen space (graphics setting
 // "Reflexionen" SSR, or RT where rays cannot be traced).
 uniform int screenReflections;
-uniform mat4 viewProjection;
+// NDC to positions relative to `cameraOrigin` (`camera_relative.glsl`,
+// whose `viewProjection` `project` and `screenSky` use too).
 uniform mat4 inverseViewProjection;
 // The far water is left out where the chunks are loaded (`columnLoaded`),
 // and within `farHole` metres of the camera at `farSink.xy` (under the
@@ -158,11 +159,11 @@ vec3 skyColor(vec3 dir) {
 
 vec3 worldAt(vec2 uv, float depth) {
     vec4 p = inverseViewProjection * vec4(vec3(uv, depth) * 2.0 - 1.0, 1.0);
-    return p.xyz / p.w;
+    return p.xyz / p.w + cameraOrigin;
 }
 
 vec3 project(vec3 world) {
-    vec4 clip = viewProjection * vec4(world, 1.0);
+    vec4 clip = clipFromWorld(world);
     return vec3(clip.xy / clip.w * 0.5 + 0.5, clip.w);
 }
 

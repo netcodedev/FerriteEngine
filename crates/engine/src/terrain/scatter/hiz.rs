@@ -117,6 +117,10 @@ struct Programs {
 #[derive(Clone)]
 pub(super) struct View {
     pub view_projection: Matrix4<f32>,
+    /// The same view as the depth was drawn: relative to `origin` (see
+    /// `camera_relative`), so the cull's depths compare like for like.
+    pub relative: Matrix4<f32>,
+    pub origin: cgmath::Point3<f32>,
     /// The view's size in pixels.
     pub size: [u32; 2],
     pub levels: Vec<Level>,
@@ -183,7 +187,14 @@ pub fn build(depth: gfx::RawId, width: u32, height: u32, view_projection: &Matri
             programs.down.set("offset", UniformValue::Int(level.offset as i32));
             gfx::dispatch(&programs.down, [level.width.div_ceil(GROUP), level.height.div_ceil(GROUP), 1]);
         }
-        state.view = Some(View { view_projection: *view_projection, size: [width, height], levels });
+        let drawn = crate::core::renderer::camera_relative::resolve(view_projection);
+        state.view = Some(View {
+            view_projection: *view_projection,
+            relative: drawn.relative,
+            origin: drawn.origin,
+            size: [width, height],
+            levels,
+        });
     })
 }
 

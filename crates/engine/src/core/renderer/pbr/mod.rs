@@ -199,7 +199,11 @@ impl Lighting {
         shader.set_uniform_1i("shadowMap", SHADOW_MAP_UNIT);
         match &self.shadow_cascades {
             Some(cascades) => {
-                let projections = cascades.map(|cascade| cascade.view_projection);
+                // Relative to the eye, as the cascades are drawn (see
+                // `camera_relative`): the same matrices to the bit.
+                let projections = cascades.map(|cascade| {
+                    crate::core::renderer::camera_relative::relative_to(&cascade.view_projection, eye).relative
+                });
                 shader.set_uniform_mat4_array("lightProjections", &projections);
                 let texels = cascades.map(|cascade| cascade.texel_size);
                 shader.set_uniform_1fv("cascadeTexel", &texels);

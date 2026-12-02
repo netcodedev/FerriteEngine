@@ -509,7 +509,7 @@ impl FarScatter {
         };
         gfx::set_pipeline(shader.pipeline(&desc));
         lighting.apply(shader);
-        shader.set_uniform_mat4("viewProjection", view_projection);
+        crate::core::renderer::camera_relative::apply(shader, view_projection);
         shader.set_uniform_3f("viewer", eye.x, eye.y, eye.z);
         self.planted.bind(shader, 2, "planted", "plantedOrigin");
         shader.set_uniform_1i("frames", FRAMES as i32);

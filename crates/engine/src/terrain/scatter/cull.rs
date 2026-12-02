@@ -70,9 +70,11 @@ layout(std430, binding = 15) readonly buffer Jobs {
     // `visible`): a dispatch covers one page's jobs. w: the depth
     // pyramid's levels (0: none, see `hiz`).
     uvec4 counts;
-    // What the pyramid was made for: the view, its size in pixels.
+    // What the pyramid was made for: the view (relative to `viewOrigin`,
+    // as the depth was drawn, see `camera_relative`), its size in pixels.
     mat4 viewProjection;
     vec4 viewSize;
+    vec4 viewOrigin;
     // Each level's width, height and first texel in `pyramid`.
     uvec4 levels[16];
     Job jobs[];
@@ -88,7 +90,7 @@ bool hidden(vec3 c, float r) {
     vec2 hi = vec2(-1.0);
     float nearest = 1.0;
     for (int k = 0; k < 8; k++) {
-        vec3 corner = c + r * vec3((k & 1) != 0 ? 1.0 : -1.0, (k & 2) != 0 ? 1.0 : -1.0, (k & 4) != 0 ? 1.0 : -1.0);
+        vec3 corner = (c - viewOrigin.xyz) + r * vec3((k & 1) != 0 ? 1.0 : -1.0, (k & 2) != 0 ? 1.0 : -1.0, (k & 4) != 0 ? 1.0 : -1.0);
         vec4 p = viewProjection * vec4(corner, 1.0);
         if (p.w <= 1e-3) {
             return false;
@@ -220,6 +222,7 @@ struct Header {
     counts: [u32; 4],
     view_projection: [[f32; 4]; 4],
     view_size: [f32; 4],
+    view_origin: [f32; 4],
     levels: [[u32; 4]; hiz::MAX_LEVELS],
 }
 
@@ -232,12 +235,14 @@ impl Header {
             counts: [0; 4],
             view_projection: [[0.0; 4]; 4],
             view_size: [0.0; 4],
+            view_origin: [0.0; 4],
             levels: [[0; 4]; hiz::MAX_LEVELS],
         };
         if let Some(view) = hiz {
             header.counts[3] = view.levels.len() as u32;
-            header.view_projection = view.view_projection.into();
+            header.view_projection = view.relative.into();
             header.view_size = [view.size[0] as f32, view.size[1] as f32, 0.0, 0.0];
+            header.view_origin = [view.origin.x, view.origin.y, view.origin.z, 0.0];
             for (slot, level) in header.levels.iter_mut().zip(&view.levels) {
                 *slot = [level.width, level.height, level.offset, 0];
             }
@@ -420,11 +425,12 @@ pub(super) mod tests {
 
     #[test]
     fn jobs_are_laid_out_as_the_shader_reads_them() {
-        // std430: six vec4 planes, a uvec4, a mat4, a vec4 and 16 uvec4s,
+        // std430: six vec4 planes, a uvec4, a mat4, two vec4s and 16 uvec4s,
         // then jobs of a mat4 and five vec4s, each aligned to 16 bytes.
-        assert_eq!(std::mem::size_of::<Header>(), 112 + 64 + 16 + 16 * 16);
+        assert_eq!(std::mem::size_of::<Header>(), 112 + 64 + 32 + 16 * 16);
         assert_eq!(std::mem::offset_of!(Header, view_projection), 112);
-        assert_eq!(std::mem::offset_of!(Header, levels), 192);
+        assert_eq!(std::mem::offset_of!(Header, view_origin), 192);
+        assert_eq!(std::mem::offset_of!(Header, levels), 208);
         assert_eq!(std::mem::size_of::<GpuJob>(), 144);
         assert_eq!(std::mem::offset_of!(GpuJob, run), 112);
         assert_eq!(COMMAND_BYTES, 20);

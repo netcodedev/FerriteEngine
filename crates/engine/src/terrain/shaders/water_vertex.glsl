@@ -16,7 +16,6 @@ out float WaveHeight;  // -1..1, height relative to the local amplitude
 out vec2 Flow;
 
 uniform mat4 model;
-uniform mat4 viewProjection;
 // The far water (see `terrain::horizon`): flat (its grid is far too coarse
 // for the waves to move it), a little under its level, and left out where
 // the chunks are loaded (see the fragment program). Its rivers have a
@@ -33,7 +32,7 @@ void main()
         world = rest - vec3(0.0, 0.15, 0.0);
         waves.offset = vec3(0.0);
     }
-    gl_Position = viewProjection * vec4(world, 1.0);
+    gl_Position = clipFromWorld(world);
     WorldPos = world;
     RestXZ = rest.xz;
     Depth = depth;

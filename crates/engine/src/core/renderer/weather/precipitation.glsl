@@ -4,7 +4,6 @@
 // the camera without the drops moving with it.
 
 #ifdef VERTEX
-uniform mat4 viewProjection;
 uniform vec3 eye;
 uniform float time;
 uniform int snowing;
@@ -81,7 +80,7 @@ void main() {
         return;
     }
     worldPos = world;
-    gl_Position = viewProjection * vec4(world, 1.0);
+    gl_Position = clipFromWorld(world);
 }
 #endif
 

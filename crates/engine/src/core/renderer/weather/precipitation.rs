@@ -69,7 +69,7 @@ impl PrecipitationRenderer {
         };
         gfx::set_pipeline(shader.pipeline(&desc));
         lighting.apply(shader);
-        shader.set_uniform_mat4("viewProjection", view_projection);
+        crate::core::renderer::camera_relative::apply(shader, view_projection);
         shader.set_uniform_3f("eye", eye.x, eye.y, eye.z);
         shader.set_uniform_1f("time", super::seconds());
         shader.set_uniform_1i("snowing", snowing as i32);

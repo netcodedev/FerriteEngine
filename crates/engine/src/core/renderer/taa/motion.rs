@@ -21,7 +21,7 @@ use cgmath::Matrix4;
 
 use crate::core::{
     gfx::{self, RawId},
-    renderer::shader::Shader,
+    renderer::{camera_relative::CameraView, shader::Shader},
 };
 
 /// As `model/vertex.glsl`.
@@ -160,9 +160,10 @@ pub fn pending() -> usize {
 }
 
 /// Draw the meshes recorded into the motion vectors' pass running now:
-/// `view_projection` is what the view was drawn with (jittered), `current`
-/// and `previous` the cameras without jitter.
-pub fn draw(view_projection: &Matrix4<f32>, current: &Matrix4<f32>, previous: &Matrix4<f32>) {
+/// `view` is what the view was drawn with (jittered), `current` and
+/// `previous` the cameras without jitter (camera-relative, see
+/// `camera_relative`).
+pub fn draw(view: &CameraView, current: &CameraView, previous: &CameraView) {
     let draws = DRAWS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     if draws.is_empty() {
         return;
@@ -188,9 +189,12 @@ pub fn draw(view_projection: &Matrix4<f32>, current: &Matrix4<f32>, previous: &M
                     ..Default::default()
                 };
                 gfx::set_pipeline(shader.pipeline(&desc));
-                shader.set_uniform_mat4("viewProjection", view_projection);
-                shader.set_uniform_mat4("currentCamera", current);
-                shader.set_uniform_mat4("previousCamera", previous);
+                crate::core::renderer::camera_relative::apply_view(shader, view);
+                // `current` has the view's origin (the same eye).
+                shader.set_uniform_mat4("currentCamera", &current.relative);
+                shader.set_uniform_mat4("previousCamera", &previous.relative);
+                let o = previous.origin;
+                shader.set_uniform_3f("previousOrigin", o.x, o.y, o.z);
             }
             shader.set_uniform_mat4("model", &draw.model);
             shader.set_uniform_mat4("previousModel", &draw.previous_model);

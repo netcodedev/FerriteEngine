@@ -201,6 +201,9 @@ fn generated_programs_compile_for_gl_and_vulkan() {
             let code = codegen::generate(graph, variant).unwrap();
             for pipeline in [Pipeline::Mesh, Pipeline::MeshDepth, Pipeline::Instanced, Pipeline::InstancedDepth, Pipeline::InstancedPrepassed, Pipeline::ImpostorBake] {
                 let (vertex, fragment) = sources(&code, pipeline);
+                // As `gfx::Program` makes them: with the camera-relative helper.
+                let helper = |s: String| crate::core::renderer::camera_relative::with_helper(&s).into_owned();
+                let (vertex, fragment) = (helper(vertex), helper(fragment));
                 let stem = format!("{name}-{}{}-{pipeline:?}", variant.cutout as u8, variant.lod0 as u8);
                 for (stage, source) in [("vert", &vertex), ("frag", &fragment)] {
                     let file = dir.join(format!("{stem}.{stage}"));

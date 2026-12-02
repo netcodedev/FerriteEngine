@@ -1427,7 +1427,7 @@ impl Component for Terrain {
             ..Default::default()
         };
         gfx::set_pipeline(shader.pipeline(&ground));
-        shader.set_uniform_mat4("viewProjection", view_projection);
+        crate::core::renderer::camera_relative::apply(shader, view_projection);
         // Every pass picks the same level of detail for a chunk, by its
         // distance from the camera: the shadows fall from the ground that
         // is drawn, and the depth prepass matches the shading pass.
@@ -1470,7 +1470,7 @@ impl Component for Terrain {
             let shader = if depth_only { &look.horizon_depth_shader } else { shader };
             gfx::set_pipeline(shader.pipeline(&ground));
             if depth_only {
-                shader.set_uniform_mat4("viewProjection", view_projection);
+                crate::core::renderer::camera_relative::apply(shader, view_projection);
             }
             shader.set_uniform_1i("isHorizon", 1);
             let load = StreamRadius::current().load as f32;

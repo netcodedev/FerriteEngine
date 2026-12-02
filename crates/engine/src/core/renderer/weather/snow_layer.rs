@@ -188,7 +188,7 @@ impl SnowLayer {
         gfx::set_vertex_buffer(0, &self.vertices, 0, Self::layout().stride);
         gfx::set_index_buffer(&self.indices, gfx::IndexFormat::U32);
         lighting.apply(shader);
-        shader.set_uniform_mat4("viewProjection", view_projection);
+        crate::core::renderer::camera_relative::apply(shader, view_projection);
         shader.set_uniform_1f("cells", CELLS as f32);
         shader.set_uniform_1f("waterLine", water_line());
         shader.set_uniform_1f("minUnderPrint", MIN_UNDER_PRINT);

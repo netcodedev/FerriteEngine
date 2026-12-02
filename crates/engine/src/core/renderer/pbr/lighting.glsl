@@ -62,6 +62,8 @@ uniform samplerCubeArrayShadow lightShadowMaps;
 // match `SHADOW_CASCADES` in `light/skylight.rs`.
 const int SHADOW_CASCADES = 4;
 uniform sampler2DArrayShadow shadowMap;
+// Relative to `cameraPosition` (camera-relative, see
+// `renderer/camera_relative.rs`): exact kilometres from the origin.
 uniform mat4 lightProjections[SHADOW_CASCADES];
 // World size of one texel of each cascade.
 uniform float cascadeTexel[SHADOW_CASCADES];
@@ -155,7 +157,7 @@ float screenOcclusion() {
 }
 
 vec3 cascadeCoord(int cascade, vec3 worldPos) {
-    vec4 lightSpace = lightProjections[cascade] * vec4(worldPos, 1.0);
+    vec4 lightSpace = lightProjections[cascade] * vec4(worldPos - cameraPosition, 1.0);
     return lightSpace.xyz / lightSpace.w * 0.5 + 0.5;
 }
 

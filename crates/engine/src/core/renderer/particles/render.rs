@@ -154,7 +154,7 @@ pub(super) fn draw(
         gfx::set_pipeline(shader.pipeline(&desc));
         gfx::set_vertex_buffer(0, &renderer.instances, 0, instance_layout().stride);
         lighting.apply(shader);
-        shader.set_uniform_mat4("viewProjection", view_projection);
+        crate::core::renderer::camera_relative::apply(shader, view_projection);
         shader.set_uniform_3fv("camRight", &right);
         shader.set_uniform_3fv("camUp", &up);
         shader.set_uniform_3f("eye", eye.x, eye.y, eye.z);

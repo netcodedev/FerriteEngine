@@ -338,8 +338,12 @@ pub fn draw<'a>(
             ..Default::default()
         };
         gfx::set_pipeline(ws.pipeline(&desc));
-        ws.set_uniform_mat4("viewProjection", view_projection);
-        let inverse = view_projection.invert().unwrap_or(Matrix4::identity());
+        // Camera-relative (see `camera_relative`): the inverse maps the
+        // depth to positions relative to the eye, exact far from the origin.
+        let view = crate::core::renderer::camera_relative::resolve(view_projection);
+        crate::core::renderer::camera_relative::apply_view(ws, &view);
+        let relative: Matrix4<f64> = view.relative.cast().expect("f32 fits f64");
+        let inverse = relative.invert().map_or(Matrix4::identity(), |m| m.cast().expect("f64 fits f32"));
         ws.set_uniform_mat4("inverseViewProjection", &inverse);
         ws.set_uniform_1f("uTime", START.elapsed().as_secs_f32());
         ws.set_uniform_1fv("waveTimePhase", &wave_time_phases(START.elapsed().as_secs_f64()));

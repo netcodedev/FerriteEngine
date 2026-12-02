@@ -17,7 +17,6 @@ use std::{
     time::Instant,
 };
 
-use cgmath::Matrix4;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -577,15 +576,19 @@ impl Hdr {
     /// What the camera's view is drawn with, given its view-projection:
     /// with TAA, shifted by this frame's jitter (and models record their
     /// motion until `finish`); otherwise as it is. Call after `begin`.
-    pub fn view_projection(&mut self, view_projection: Matrix4<f32>) -> Matrix4<f32> {
+    /// Both forms of the view alike (see `camera_relative`).
+    pub fn view_projection(
+        &mut self,
+        camera: crate::core::renderer::camera_relative::CameraView,
+    ) -> crate::core::renderer::camera_relative::CameraView {
         let (Some(view), Some(taa)) = (self.view.as_ref(), self.taa.as_mut()) else {
-            return view_projection;
+            return camera;
         };
         if self.destination.is_none() || view.taa.is_none() {
-            return view_projection;
+            return camera;
         }
         taa::motion::begin_frame();
-        taa.begin_frame(view_projection, view.width, view.height)
+        taa.begin_frame(camera, view.width, view.height)
     }
 
     /// The target the scene is drawn into, with its size, while it is.

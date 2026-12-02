@@ -5,7 +5,6 @@
 layout (location = 0) in vec3 position;
 
 uniform mat4 model;
-uniform mat4 viewProjection;
 // The horizon (see `terrain::horizon`) lies `horizon::SINK` metres under
 // the ground it samples, so the chunks' edges (their skirts) stand over it
 // where they meet; where the chunks are loaded it is left out (see
@@ -28,6 +27,6 @@ out vec3 WorldPos;
 void main()
 {
     vec4 worldPosition = vec4(sinkHorizon((model * vec4(position, 1.0)).xyz), 1.0);
-    gl_Position = viewProjection * worldPosition;
+    gl_Position = clipFromWorld(worldPosition.xyz);
     WorldPos = worldPosition.xyz;
 }

@@ -65,7 +65,7 @@ impl LineRenderer {
             ..Default::default()
         };
         gfx::set_pipeline(renderer.shader.pipeline(&desc));
-        renderer.shader.set_uniform_mat4("viewProjection", view_projection);
+        crate::core::renderer::camera_relative::apply(&renderer.shader, view_projection);
         renderer.shader.set_uniform_3fv("color", &color);
         // A fresh store: lines drawn before may still be read from the old.
         renderer.vertices.replace(gfx::as_bytes(&ends));

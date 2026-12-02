@@ -4,7 +4,6 @@
 
 layout(location = 0) in vec2 aGrid; // cell corner, 0..cells on each side
 
-uniform mat4 viewProjection;
 uniform vec3 cameraPosition;
 uniform vec2 levelCenter;
 uniform float spacing;
@@ -83,5 +82,5 @@ void main() {
     float top = flatLayer == 1 ? full : max(left, min(minUnderPrint, snowDepth)) * Cover;
     Lift = full - top;
     WorldPos = vec3(p.x, ground + top - (1.0 - Cover) * SINK, p.y);
-    gl_Position = viewProjection * vec4(WorldPos, 1.0);
+    gl_Position = clipFromWorld(WorldPos);
 }

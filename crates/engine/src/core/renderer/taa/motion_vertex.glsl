@@ -14,10 +14,12 @@ layout (location = 4) in vec4 weights;
 
 uniform mat4 model;
 uniform mat4 previousModel;
-// What the view was drawn with (jittered), and the cameras without jitter.
-uniform mat4 viewProjection;
+// What the view was drawn with (jittered: `viewProjection` of
+// `camera_relative.glsl`), and the cameras without jitter, each relative
+// to its own eye (`cameraOrigin`, `previousOrigin`).
 uniform mat4 currentCamera;
 uniform mat4 previousCamera;
+uniform vec3 previousOrigin;
 uniform mat4 boneTransforms[MAX_BONES];
 uniform mat4 previousBones[MAX_BONES];
 
@@ -37,7 +39,8 @@ void main() {
     }
     vec4 objectPosition = BoneTransform * vec4(position, 1.0);
     vec4 worldPosition = model * objectPosition;
-    gl_Position = viewProjection * worldPosition;
-    currentClip = currentCamera * worldPosition;
-    previousClip = previousCamera * (previousModel * (previousBone * vec4(position, 1.0)));
+    gl_Position = clipFromWorld(worldPosition.xyz);
+    currentClip = currentCamera * vec4(worldPosition.xyz - cameraOrigin, 1.0);
+    vec4 previousWorld = previousModel * (previousBone * vec4(position, 1.0));
+    previousClip = previousCamera * vec4(previousWorld.xyz - previousOrigin, 1.0);
 }

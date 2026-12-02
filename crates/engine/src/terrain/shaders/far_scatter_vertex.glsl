@@ -12,7 +12,6 @@ layout (location = 1) in vec4 model;
 // `far_scatter::DENSE_REACH`).
 layout (location = 2) in float scale;
 
-uniform mat4 viewProjection;
 uniform vec3 viewer;
 // Columns whose chunks carry their own models (see `columns.glsl`).
 uniform sampler2D planted;
@@ -47,7 +46,7 @@ void main() {
 
     vec3 world = model.xyz + scale * (right * ((corner.x * 2.0 - 1.0) * card.x)
         + vec3(0.0, mix(card.y, card.z, corner.y), 0.0));
-    gl_Position = viewProjection * vec4(world, 1.0);
+    gl_Position = clipFromWorld(world);
     WorldPos = world;
     Uv = corner;
 }

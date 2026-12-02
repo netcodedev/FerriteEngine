@@ -821,7 +821,7 @@ impl ScatterInstances {
             }
             current = Some(shader.id());
             gfx::set_pipeline(shader.pipeline(desc));
-            shader.set_uniform_mat4("viewProjection", view_projection);
+            crate::core::renderer::camera_relative::apply(shader, view_projection);
             shader.set_uniform_mat4("parentTransform", parent_transform);
             let Frame { origin: o, extent: e } = self.frame;
             shader.set_uniform_3f("instanceOrigin", o[0], o[1], o[2]);

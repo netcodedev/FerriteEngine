@@ -8,7 +8,6 @@ layout(location = 1) in vec4 color;
 layout(location = 2) in vec4 velocityRotation;
 layout(location = 3) in vec4 seedLife;
 
-uniform mat4 viewProjection;
 uniform vec3 camRight;
 uniform vec3 camUp;
 uniform vec3 eye;
@@ -46,7 +45,7 @@ void main() {
     worldPos = center + offset;
     particleColor = color;
     seed = seedLife.x;
-    gl_Position = viewProjection * vec4(worldPos, 1.0);
+    gl_Position = clipFromWorld(worldPos);
 }
 #endif
 

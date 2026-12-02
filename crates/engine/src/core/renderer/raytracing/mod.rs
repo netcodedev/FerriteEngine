@@ -31,7 +31,7 @@ use std::{
     rc::Rc,
 };
 
-use cgmath::{EuclideanSpace, InnerSpace, Matrix4, Point3, SquareMatrix, Vector3};
+use cgmath::{InnerSpace, Matrix4, Point3, SquareMatrix, Vector3};
 
 mod ao;
 mod denoise;
@@ -1040,12 +1040,12 @@ fn fullscreen() -> gfx::PipelineDesc {
 }
 
 /// `view_projection` with the camera at the origin: maps positions
-/// relative to `eye`. In f64, then inverted: NDC to camera-relative
+/// relative to `eye`, as the view was drawn (`camera_relative`: the
+/// camera's exact matrix). Inverted in f64: NDC to camera-relative
 /// positions, which keep their precision kilometres from the origin.
 fn inverse_relative(view_projection: &Matrix4<f32>, eye: Point3<f32>) -> Matrix4<f32> {
-    let vp: Matrix4<f64> = view_projection.cast().expect("f32 fits f64");
-    let eye: Point3<f64> = eye.cast().expect("f32 fits f64");
-    let relative = vp * Matrix4::from_translation(eye.to_vec());
+    let view = crate::core::renderer::camera_relative::relative_to(view_projection, eye);
+    let relative: Matrix4<f64> = view.relative.cast().expect("f32 fits f64");
     relative
         .invert()
         .map_or(Matrix4::identity(), |m| m.cast().expect("f64 fits f32"))
@@ -1540,7 +1540,9 @@ mod tests {
         let (water_vertex, water) = crate::terrain::shaders::water_sources();
         let mut passes = passes.to_vec();
         passes.push(("terrain_reflections", rays(terrain)));
-        let lit = [("water_reflections", water_vertex, rays(water))];
+        // With the camera-relative helper, as `gfx::Program` gives it.
+        let helper = |source: String| crate::core::renderer::camera_relative::with_helper(&source).into_owned();
+        let lit = [("water_reflections", helper(water_vertex), helper(rays(water)))];
         let out = std::env::temp_dir().join(format!("ferrite-rt-passes-{}", std::process::id()));
         std::fs::create_dir_all(&out).unwrap();
         let mut failures = Vec::new();

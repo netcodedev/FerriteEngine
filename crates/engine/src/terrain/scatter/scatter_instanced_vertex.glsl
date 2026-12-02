@@ -11,7 +11,6 @@ uniform vec3 instanceExtent;
 // RGBA, 8 bits each (white where the file has none).
 layout (location = 7) in uint vertexColor;
 
-uniform mat4 viewProjection;
 uniform mat4 parentTransform;
 // Detail instances (grass): the camera's x and z, the range they are
 // planted to, and the share of it at its end over which they fade away. A
@@ -94,7 +93,7 @@ void main() {
     i.pivot = pivot;
     i.tint = Tint;
     worldPos.xyz += materialWorldOffset(i);
-    gl_Position = viewProjection * worldPos;
+    gl_Position = clipFromWorld(worldPos.xyz);
     WorldPos = worldPos.xyz;
     TexCoords = texCoords;
     VertexColor = i.color;
