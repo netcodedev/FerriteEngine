@@ -126,3 +126,23 @@ keep it). The step to camera-relative happens where it is uploaded:
   outline/debug fullscreen), point-light cube lookups (distance based),
   weather exposure lookups (orthographic, mm-level), editor picking (CPU
   rays), `ViewFrustum`.
+
+## Results (2026-12-02)
+
+- `camera_relative::tests::depth_seven_kilometres_out_comes_back_to_a_millimetre`:
+  points 1-25 m in front of the Black Start city pose, depth turned back
+  into distance: 0.34 mm worst now, 31 mm before (f32 NDC itself allows
+  about 0.1-0.5 mm there with near 0.1).
+- RT phantom check (temporary debug in `trace.glsl`: a primary ray's hit
+  vs. the depth's distance, dark where they differ by more than 2 cm), at
+  (-2692.1, 222.21, 6618.78): before, blotches in steps over roads, roofs,
+  walls and grass; now only where the traced scene really differs from
+  the drawn one (grass blades, foliage cards, far LODs).
+- world_spots at that pose, default (High + RT), Low, Medium, TAA, MSAA
+  off and GL: the same pictures, apart from run-to-run foliage noise and
+  fixed artifacts (pavement/grass z-fighting decided by the geometry, a
+  dark streak at a roof seam, shadow banding beside doors).
+- city_bench (530 houses, 3 rounds each, alternating): render CPU median
+  2.44 ms before, 2.39 ms now (each program's view is set only when it
+  changes); GPU per pass unchanged.
+- The 2026-12-01 stop-gap in `trace.glsl` stays: it is exact anyway.
