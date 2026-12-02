@@ -10,7 +10,7 @@ use crate::core::{
     graphics::{level_settings, Level, Param, FIXED},
 };
 
-use super::{known_biomes, known_features, FadeMode, GraphNode, NodeId, NodeKind, PinRef, ScatterGraph, SpawnMesh, SpawnRange, SplitBy, Wire};
+use super::{known_biomes, known_features, BiomeShare, FadeMode, GraphNode, NodeId, NodeKind, PinRef, ScatterGraph, SpawnMesh, SpawnRange, SplitBy, VariantShare, Wire};
 
 /// The properties of a value that may follow a graphics setting: which
 /// one it follows (`<name> follows`), then the value, or one per level
@@ -207,7 +207,10 @@ impl NodeKind {
             NodeKind::Slope { min: 0.0, max: 30.0, soft: 5.0 },
             NodeKind::Height { min: 0.0, max: 500.0, soft: 5.0 },
             NodeKind::WorldChance { tag: String::new() },
-            NodeKind::Biome { biome: known_biomes().first().cloned().unwrap_or_default() },
+            NodeKind::Biome {
+                biome: String::new(),
+                biomes: known_biomes().first().map(|b| vec![BiomeShare { biome: b.clone(), weight: 1.0 }]).unwrap_or_default(),
+            },
             NodeKind::Clearance { feature: known_features().first().cloned().unwrap_or_default(), distance: 3.0, soft: 0.0 },
             NodeKind::Noise { wavelength: 25.0, threshold: 0.5, softness: 0.2, seed: 1, world_seed: false },
             NodeKind::DensityCut { multiplier: 1.0 },
@@ -230,6 +233,7 @@ impl NodeKind {
                 fade: Param::Fixed(0.2),
                 fade_mode: FadeMode::Shrink,
                 density: Param::Fixed(1.0),
+                variants: Vec::new(),
             }),
         ]
     }
@@ -266,17 +270,19 @@ impl NodeKind {
                 };
                 vec![feature, Property::ranged("distance", *distance, 0.0, 100.0), Property::ranged("soft", *soft, 0.0, 50.0)]
             }
-            NodeKind::Biome { biome } => {
-                let biomes = known_biomes();
-                if biomes.is_empty() {
-                    vec![Property::text("biome", biome.clone())]
-                } else {
-                    let mut options = biomes;
-                    if !options.contains(biome) && !biome.is_empty() {
-                        options.push(biome.clone());
+            NodeKind::Biome { biome, biomes } => {
+                // A weight per biome of the world (0: not listed), then
+                // any listed the world does not have.
+                let shares = super::biome_shares(biome, biomes);
+                let weight = |name: &str| shares.iter().find(|(b, _)| *b == name).map_or(0.0, |(_, w)| *w);
+                let mut names = known_biomes();
+                for (b, _) in &shares {
+                    if !names.iter().any(|n| n == b) {
+                        names.push(b.to_string());
                     }
-                    vec![Property::choice("biome", biome.clone(), options)]
                 }
+                // Setting `biome <name>` for one not shown adds it too.
+                names.iter().map(|name| Property::ranged(format!("{BIOME_PREFIX}{name}"), weight(name), 0.0, 1.0)).collect()
             }
             NodeKind::Slope { min, max, soft } => vec![
                 Property::ranged("min", *min, 0.0, 90.0),
@@ -358,6 +364,18 @@ impl NodeKind {
                     Property::ranged("tint", spawn.tint, 0.0, 1.0),
                     Property::ranged("normals up", spawn.normals_up, 0.0, 1.0),
                 ]);
+                // How often each variant is planted (all at 1: alike).
+                let names = spawn.variant_names();
+                if names.len() > 1 {
+                    let weight = |name: &str| {
+                        if spawn.variants.is_empty() {
+                            1.0
+                        } else {
+                            spawn.variants.iter().find(|v| v.name == name).map_or(0.0, |v| v.weight)
+                        }
+                    };
+                    properties.extend(names.iter().map(|name| Property::ranged(format!("{VARIANT_PREFIX}{name}"), weight(name), 0.0, 1.0)));
+                }
                 properties
             }
         }
@@ -427,13 +445,30 @@ impl NodeKind {
             },
             (NodeKind::Clearance { distance, .. }, "distance") => set(distance),
             (NodeKind::Clearance { soft, .. }, "soft") => set(soft),
-            (NodeKind::Biome { biome }, "biome") => match value.as_text() {
-                Some(text) => {
-                    *biome = text.trim().to_string();
+            // Older name of the setting: one biome, all of it.
+            (NodeKind::Biome { biome, biomes }, "biome") => match value.as_text().map(str::trim) {
+                Some(text) if !text.is_empty() => {
+                    biome.clear();
+                    *biomes = vec![BiomeShare { biome: text.to_string(), weight: 1.0 }];
                     true
                 }
-                None => false,
+                _ => false,
             },
+            (NodeKind::Biome { biome, biomes }, name) if name.starts_with(BIOME_PREFIX) => {
+                let Some(weight) = float else { return false };
+                let name = &name[BIOME_PREFIX.len()..];
+                take_old_biome(biome, biomes);
+                let weight = weight.clamp(0.0, 1.0);
+                match biomes.iter().position(|b| b.biome == name) {
+                    Some(i) if weight <= 0.0 => {
+                        biomes.remove(i);
+                    }
+                    Some(i) => biomes[i].weight = weight,
+                    None if weight > 0.0 => biomes.push(BiomeShare { biome: name.to_string(), weight }),
+                    None => {}
+                }
+                true
+            }
             (NodeKind::DensityCut { multiplier }, "multiplier") => set(multiplier),
             (NodeKind::Rotate { yaw_min, .. }, "yaw min") => set(yaw_min),
             (NodeKind::Rotate { yaw_max, .. }, "yaw max") => set(yaw_max),
@@ -474,6 +509,28 @@ impl NodeKind {
                     spawn.interactive = Some(*v);
                     true
                 }
+                (name, _) if name.starts_with(VARIANT_PREFIX) => {
+                    let Some(weight) = float else { return false };
+                    let name = &name[VARIANT_PREFIX.len()..];
+                    let names = spawn.variant_names();
+                    if !names.iter().any(|n| n == name) {
+                        return false;
+                    }
+                    if spawn.variants.is_empty() {
+                        // Until now all alike: every one at 1.
+                        spawn.variants = names.iter().map(|n| VariantShare { name: n.clone(), weight: 1.0 }).collect();
+                    }
+                    let weight = weight.clamp(0.0, 1.0);
+                    match spawn.variants.iter_mut().find(|v| v.name == name) {
+                        Some(v) => v.weight = weight,
+                        None => spawn.variants.push(VariantShare { name: name.to_string(), weight }),
+                    }
+                    // All at 1 again: alike, as with none listed.
+                    if spawn.variants.len() == names.len() && spawn.variants.iter().all(|v| v.weight == 1.0) {
+                        spawn.variants.clear();
+                    }
+                    true
+                }
                 ("tint", _) => set(&mut spawn.tint),
                 ("normals up", _) => set(&mut spawn.normals_up),
                 ("fade mode", PropertyValue::Text(text)) => {
@@ -497,6 +554,38 @@ impl NodeKind {
                 }
             },
             _ => false,
+        }
+    }
+}
+
+/// `Filter: Biome`'s properties: `biome <name>`, its weight.
+const BIOME_PREFIX: &str = "biome ";
+/// `Spawn mesh`'s properties: `variant <name>`, how often it is planted.
+const VARIANT_PREFIX: &str = "variant ";
+
+/// An older file's single `biome` moved into the list, before the list is
+/// changed.
+fn take_old_biome(biome: &mut String, biomes: &mut Vec<BiomeShare>) {
+    if !biome.is_empty() {
+        if biomes.is_empty() {
+            biomes.push(BiomeShare { biome: biome.clone(), weight: 1.0 });
+        }
+        biome.clear();
+    }
+}
+
+impl SpawnMesh {
+    /// The variants of its model asset, as its sidecar lists them; none
+    /// when it names one variant, has no asset or the asset is missing.
+    pub fn variant_names(&self) -> Vec<String> {
+        let Some(asset) = &self.asset else { return Vec::new() };
+        if asset.part.is_some() {
+            return Vec::new();
+        }
+        let database = crate::core::assets::database();
+        match database.get(asset.id).map(|entry| &entry.meta.kind) {
+            Some(crate::core::assets::AssetKind::Model(model)) => model.variants.iter().map(|v| v.name.clone()).collect(),
+            _ => Vec::new(),
         }
     }
 }

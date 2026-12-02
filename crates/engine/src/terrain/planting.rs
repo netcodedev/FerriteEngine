@@ -16,8 +16,8 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
-        mpsc::{self, Receiver, Sender},
-        Arc, Mutex,
+        mpsc::{self, Receiver},
+        Arc, Condvar, Mutex, OnceLock,
     },
 };
 
@@ -28,7 +28,7 @@ use super::{
         graph::{
             evaluate,
             gpu::{GpuPlan, GroundBake},
-            NodeId, Placement, Rect, ScatterGraph,
+            Evaluation, NodeId, Placement, Rect, ScatterGraph,
         },
         ScatterSpec,
     },
@@ -36,8 +36,116 @@ use super::{
     TerrainSource, CHUNK_SIZE_FLOAT,
 };
 
-/// Worker threads (the chunk loaders have their own).
-const WORKERS: usize = 2;
+/// Worker threads (the chunk loaders have their own): a quarter of the
+/// cores, 2 to 4.
+fn workers() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(2, 4)
+}
+
+/// The jobs waiting for a worker: chunks first (the far models wait for
+/// them, see `far_scatter`), then detail cells (grass, near the camera
+/// only), each the one nearest the camera first. Closed when the
+/// `Planting` goes.
+#[derive(Default)]
+struct Queue {
+    waiting: Mutex<Waiting>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct Waiting {
+    chunks: Vec<Job>,
+    cells: Vec<Job>,
+    /// The camera on the ground, as last told (`Planting::set_eye`).
+    eye: [f32; 2],
+    closed: bool,
+}
+
+impl Waiting {
+    /// The job of `jobs` nearest `eye`, taken out.
+    fn nearest(jobs: &mut Vec<Job>, eye: [f32; 2]) -> Option<Job> {
+        let index = jobs
+            .iter()
+            .enumerate()
+            .map(|(i, job)| (i, job.spot.distance_sq(eye)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))?
+            .0;
+        Some(jobs.swap_remove(index))
+    }
+}
+
+impl Queue {
+    fn push(&self, job: Job) -> bool {
+        let Ok(mut waiting) = self.waiting.lock() else {
+            return false;
+        };
+        match job.spot {
+            Spot::Chunk(_) => waiting.chunks.push(job),
+            Spot::Cell(_) => waiting.cells.push(job),
+        }
+        self.ready.notify_one();
+        true
+    }
+
+    /// The next job, waiting for one; `None` once closed.
+    fn pop(&self) -> Option<Job> {
+        let mut waiting = self.waiting.lock().ok()?;
+        loop {
+            if waiting.closed {
+                return None;
+            }
+            let eye = waiting.eye;
+            if let Some(job) = Waiting::nearest(&mut waiting.chunks, eye).or_else(|| Waiting::nearest(&mut waiting.cells, eye)) {
+                return Some(job);
+            }
+            waiting = self.ready.wait(waiting).ok()?;
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut waiting) = self.waiting.lock() {
+            waiting.closed = true;
+        }
+        self.ready.notify_all();
+    }
+}
+
+/// Graph evaluations kept for the other chunks and outputs that share
+/// them.
+const KEPT_EVALUATIONS: usize = 512;
+
+/// An evaluation: world generation, where (a chunk's column, or a detail
+/// cell), graph.
+type EvaluationKey = (u64, Spot, u64);
+
+/// The graphs worked out lately on the CPU. One evaluation works out every
+/// output of a graph, and a landscape graph is worked out on a chunk's
+/// whole column: so every output of a graph on a detail cell, and every
+/// chunk of a column, share one. Before, a meadow graph of seven outputs
+/// was worked out seven times per cell and a tree graph of five outputs on
+/// a column of eight chunks forty times; after a long flight the far trees
+/// waited some 20 s for the real ones behind the grass. A worker that asks
+/// for an evaluation another one is working out waits for it.
+#[derive(Default)]
+struct Evaluations {
+    kept: HashMap<EvaluationKey, Arc<OnceLock<Arc<Evaluation>>>>,
+    order: VecDeque<EvaluationKey>,
+}
+
+impl Evaluations {
+    fn slot(&mut self, key: EvaluationKey) -> Arc<OnceLock<Arc<Evaluation>>> {
+        if let Some(slot) = self.kept.get(&key) {
+            return Arc::clone(slot);
+        }
+        while self.order.len() >= KEPT_EVALUATIONS {
+            if let Some(old) = self.order.pop_front() {
+                self.kept.remove(&old);
+            }
+        }
+        self.order.push_back(key);
+        Arc::clone(self.kept.entry(key).or_default())
+    }
+}
 
 /// Plans handed to the GPU per frame at most.
 const GPU_STARTS_PER_FRAME: usize = 4;
@@ -79,8 +187,12 @@ struct Done {
 }
 
 pub(super) struct Planting {
-    jobs: Sender<Job>,
+    jobs: Arc<Queue>,
+    /// Worker threads that started; with none, jobs are worked out here.
+    workers: usize,
     done: Receiver<Done>,
+    /// Shared with the workers.
+    evaluations: Arc<Mutex<Evaluations>>,
     /// Asked for and not picked up yet.
     pending: HashSet<Key>,
     ready: HashMap<Key, Points>,
@@ -101,29 +213,31 @@ impl Planting {
     }
 
     pub(super) fn new() -> Self {
-        let (jobs, job_rx) = mpsc::channel::<Job>();
+        let jobs = Arc::new(Queue::default());
         let (done_tx, done) = mpsc::channel::<Done>();
-        let job_rx = Arc::new(Mutex::new(job_rx));
-        for i in 0..WORKERS {
-            let job_rx = Arc::clone(&job_rx);
+        let evaluations = Arc::new(Mutex::new(Evaluations::default()));
+        let mut started = 0;
+        for i in 0..workers() {
+            let jobs = Arc::clone(&jobs);
             let done_tx = done_tx.clone();
-            let _ = std::thread::Builder::new().name(format!("planting-{i}")).spawn(move || loop {
-                let job = match job_rx.lock() {
-                    Ok(rx) => rx.recv(),
-                    Err(_) => return,
-                };
-                let Ok(job) = job else {
+            let evaluations = Arc::clone(&evaluations);
+            let spawned = std::thread::Builder::new().name(format!("planting-{i}")).spawn(move || loop {
+                let Some(job) = jobs.pop() else {
                     return;
                 };
-                let outcome = job.spot.work(&*job.source, &job.graph, job.output, job.gpu);
+                let shared = (job.generation, job.graph_key, &*evaluations);
+                let outcome = job.spot.work(&*job.source, &job.graph, job.output, job.gpu, shared);
                 if done_tx.send(Done { generation: job.generation, key: (job.spot, job.salt, job.graph_key), outcome }).is_err() {
                     return;
                 }
             });
+            started += usize::from(spawned.is_ok());
         }
         Planting {
             jobs,
+            workers: started,
             done,
+            evaluations,
             pending: HashSet::new(),
             ready: HashMap::new(),
             baked: VecDeque::new(),
@@ -135,6 +249,14 @@ impl Planting {
     /// Forget everything asked for so far (the world changed).
     pub(super) fn reset(&mut self) {
         self.generation += 1;
+        // Jobs of the old world are not worth working out.
+        if let Ok(mut waiting) = self.jobs.waiting.lock() {
+            waiting.chunks.clear();
+            waiting.cells.clear();
+        }
+        if let Ok(mut evaluations) = self.evaluations.lock() {
+            *evaluations = Evaluations::default();
+        }
         self.pending.clear();
         self.ready.clear();
         self.baked.clear();
@@ -236,7 +358,7 @@ impl Planting {
                 graph_key: spec.graph_key,
                 gpu: generate::available(),
             };
-            if self.jobs.send(job).is_err() {
+            if self.workers == 0 || !self.jobs.push(job) {
                 // No worker (it cannot start): work it out here.
                 self.pending.remove(&key);
                 return Some(key.0.placements(&**source, &spec.graph, spec.output));
@@ -245,12 +367,43 @@ impl Planting {
         None
     }
 
-    /// Drop points kept for chunks that are not there any more.
+    /// Where the camera is: the workers take the jobs nearest it first.
+    pub(super) fn set_eye(&mut self, x: f32, z: f32) {
+        if let Ok(mut waiting) = self.jobs.waiting.lock() {
+            waiting.eye = [x, z];
+        }
+    }
+
+    /// Drop points kept, and jobs waiting, for chunks that are not there
+    /// any more.
     pub(super) fn retain(&mut self, keep: impl Fn(ChunkCoord) -> bool) {
         self.ready.retain(|(spot, _, _), _| match spot {
             Spot::Chunk(coord) => keep(*coord),
             Spot::Cell(_) => true,
         });
+        self.drop_waiting(|job| match job.spot {
+            Spot::Chunk(coord) => keep(coord),
+            Spot::Cell(_) => true,
+        });
+    }
+
+    /// Take the waiting jobs `keep` says no to out of the queue: they are
+    /// asked for again if wanted later (flown past before a worker got to
+    /// them).
+    fn drop_waiting(&mut self, keep: impl Fn(&Job) -> bool) {
+        let Ok(mut waiting) = self.jobs.waiting.lock() else {
+            return;
+        };
+        let waiting = &mut *waiting;
+        for jobs in [&mut waiting.chunks, &mut waiting.cells] {
+            jobs.retain(|job| {
+                let kept = keep(job);
+                if !kept {
+                    self.pending.remove(&(job.spot, job.salt, job.graph_key));
+                }
+                kept
+            });
+        }
     }
 
     /// Drop detail cells (by cell, output salt and graph) no longer
@@ -260,10 +413,28 @@ impl Planting {
             Spot::Chunk(_) => true,
             Spot::Cell(cell) => keep(*cell, *salt, *graph_key),
         });
+        self.drop_waiting(|job| match job.spot {
+            Spot::Chunk(_) => true,
+            Spot::Cell(cell) => keep(cell, job.salt, job.graph_key),
+        });
+    }
+}
+
+impl Drop for Planting {
+    fn drop(&mut self) {
+        self.jobs.close();
     }
 }
 
 impl Spot {
+    /// Squared distance on the ground from the middle of its rectangle to
+    /// `eye`.
+    fn distance_sq(&self, eye: [f32; 2]) -> f32 {
+        let rect = self.rect();
+        let (dx, dz) = ((rect.x0 + rect.x1) / 2.0 - eye[0], (rect.z0 + rect.z1) / 2.0 - eye[1]);
+        dx * dx + dz * dz
+    }
+
     /// The rectangle a graph is worked out on.
     fn rect(&self) -> Rect {
         match *self {
@@ -274,7 +445,16 @@ impl Spot {
 
     /// The points, or with `gpu` (where it saves work) the ground baked
     /// for the GPU to lay them.
-    fn work(&self, source: &dyn TerrainSource, graph: &ScatterGraph, output: NodeId, gpu: bool) -> Outcome {
+    /// `shared`: the world's generation, the graph's key and the
+    /// evaluations worked out lately, to be shared (see `Evaluations`).
+    fn work(
+        &self,
+        source: &dyn TerrainSource,
+        graph: &ScatterGraph,
+        output: NodeId,
+        gpu: bool,
+        shared: (u64, u64, &Mutex<Evaluations>),
+    ) -> Outcome {
         if gpu {
             if let Ok(plan) = GpuPlan::compile(graph, output, self.rect()) {
                 if plan.worth_it() {
@@ -283,7 +463,27 @@ impl Spot {
                 }
             }
         }
-        Outcome::Points(self.placements(source, graph, output))
+        let (generation, graph_key, evaluations) = shared;
+        // A chunk's graph is worked out on its column.
+        let (key_spot, rect) = match *self {
+            Spot::Chunk(coord) => (Spot::Chunk(ChunkCoord::new(coord.x, 0, coord.z)), Rect::column(coord.x, coord.z)),
+            Spot::Cell(cell) => (*self, cell_rect(cell)),
+        };
+        let slot = match evaluations.lock() {
+            Ok(mut evaluations) => evaluations.slot((generation, key_spot, graph_key)),
+            Err(_) => return Outcome::Points(self.placements(source, graph, output)),
+        };
+        let evaluation = slot.get_or_init(|| {
+            Arc::new(evaluate(graph, source, rect).unwrap_or_else(|e| {
+                log::warn!("terrain scatter: {e}");
+                Evaluation::default()
+            }))
+        });
+        let placements = evaluation.placements(output);
+        Outcome::Points(match *self {
+            Spot::Chunk(coord) => within_chunk(coord, placements),
+            Spot::Cell(_) => placements.to_vec(),
+        })
     }
 
     fn placements(&self, source: &dyn TerrainSource, graph: &ScatterGraph, output: NodeId) -> Vec<Placement> {
@@ -304,15 +504,8 @@ impl Spot {
 /// worked out on the chunk's column, kept where they stand within the
 /// chunk's height.
 pub fn placements_at(source: &dyn TerrainSource, coord: ChunkCoord, graph: &ScatterGraph, output: NodeId) -> Vec<Placement> {
-    let floor = coord.floor();
-    let ceiling = floor + CHUNK_SIZE_FLOAT;
     match evaluate(graph, source, Rect::column(coord.x, coord.z)) {
-        Ok(evaluation) => evaluation
-            .placements(output)
-            .iter()
-            .filter(|p| p.position[1] >= floor && p.position[1] < ceiling)
-            .copied()
-            .collect(),
+        Ok(evaluation) => within_chunk(coord, evaluation.placements(output)),
         Err(e) => {
             log::warn!("terrain scatter: {e}");
             Vec::new()
@@ -351,4 +544,11 @@ mod tests {
         }
         assert!(planted > 0);
     }
+}
+
+/// The placements of a column that stand within the chunk `coord`'s height.
+fn within_chunk(coord: ChunkCoord, placements: &[Placement]) -> Vec<Placement> {
+    let floor = coord.floor();
+    let ceiling = floor + CHUNK_SIZE_FLOAT;
+    placements.iter().filter(|p| p.position[1] >= floor && p.position[1] < ceiling).copied().collect()
 }

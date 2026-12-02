@@ -199,6 +199,11 @@ impl ScatterModel {
     }
 
     /// Number of variants loaded (always at least one).
+    /// The names of its variants, in their order.
+    pub fn variant_names(&self) -> Vec<String> {
+        self.variants.iter().map(|v| v.name.clone()).collect()
+    }
+
     pub fn variant_count(&self) -> usize {
         self.variants.len()
     }
@@ -252,11 +257,14 @@ pub struct ScatterSpec {
     /// Detail range: the share of it over which they fade, and how.
     pub fade: f32,
     pub fade_mode: FadeMode,
+    /// Which variant each spot gets.
+    pub variants: VariantPick,
 }
 
 impl ScatterSpec {
     /// A model on its own, placed by hand (previews): no rules of its own.
     pub fn of_model(model: Rc<ScatterModel>) -> Self {
+        let variants = VariantPick::uniform(model.variant_count());
         Self {
             model,
             graph: Arc::new(ScatterGraph::default()),
@@ -270,6 +278,7 @@ impl ScatterSpec {
             normals_up: 0.0,
             fade: 0.2,
             fade_mode: FadeMode::Shrink,
+            variants,
         }
     }
 
@@ -285,11 +294,14 @@ impl ScatterSpec {
             && self.normals_up == other.normals_up
             && self.fade == other.fade
             && self.fade_mode == other.fade_mode
+            && self.variants == other.variants
             && (Arc::ptr_eq(&self.graph, &other.graph) || self.graph == other.graph)
     }
 }
 
 pub(super) struct ModelVariant {
+    /// The variant's name in the file (see `outline::group_nodes`).
+    pub(super) name: String,
     /// Shared with sibling variants loaded from the same multi-variant asset, so
     /// material textures live in exactly one place.
     pub(super) model: Rc<Model>,
@@ -431,6 +443,7 @@ fn variants_of(
         }
 
         out.push(ModelVariant {
+            name: group.name.clone(),
             model: shared_model.clone(),
             lods: gpu_lods,
             collider_shape,
@@ -497,16 +510,123 @@ fn is_foliage_material(model: &Model, material_index: usize) -> bool {
     }
 }
 
+/// Stable hash of a spot.
+fn spot_hash(x: f32, z: f32) -> u64 {
+    let mut h = (x.to_bits() as u64).wrapping_mul(0x9E3779B97F4A7C15);
+    h ^= (z.to_bits() as u64).wrapping_mul(0xBF58476D1CE4E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D049BB133111EB);
+    h ^= h >> 31;
+    h
+}
+
 /// Stable hash of (x, z) → variant index. Same input always picks the same variant,
 /// so a chunk's scatter doesn't reshuffle on reload.
 pub(crate) fn pick_variant_index(x: f32, z: f32, variant_count: usize) -> usize {
     if variant_count == 0 {
         return 0;
     }
-    let mut h = (x.to_bits() as u64).wrapping_mul(0x9E3779B97F4A7C15);
-    h ^= (z.to_bits() as u64).wrapping_mul(0xBF58476D1CE4E5B9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94D049BB133111EB);
-    h ^= h >> 31;
-    (h as usize) % variant_count
+    (spot_hash(x, z) as usize) % variant_count
+}
+
+/// Which variant of a model a spot gets: all alike (as `pick_variant_index`,
+/// so worlds without weights keep their trees), or by a weight each.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VariantPick {
+    count: usize,
+    /// Running sums of the weights, ending at 1; `None`: all alike.
+    cumulative: Option<Arc<[f64]>>,
+}
+
+impl VariantPick {
+    pub fn uniform(count: usize) -> Self {
+        Self { count, cumulative: None }
+    }
+
+    /// For variants `names` (in the model's order), weighted by `shares`
+    /// (`SpawnMesh::variants`): the ones not listed never. No shares, or
+    /// none with weight: all alike.
+    pub fn weighted(names: &[String], shares: &[super::graph::VariantShare]) -> Self {
+        let weights: Vec<f64> = names
+            .iter()
+            .map(|name| shares.iter().find(|s| s.name == *name).map_or(0.0, |s| s.weight.max(0.0) as f64))
+            .collect();
+        let total: f64 = weights.iter().sum();
+        if shares.is_empty() || total <= 0.0 {
+            return Self::uniform(names.len());
+        }
+        let mut sum = 0.0;
+        let cumulative: Arc<[f64]> = weights
+            .iter()
+            .map(|w| {
+                sum += w / total;
+                sum
+            })
+            .collect();
+        Self { count: names.len(), cumulative: Some(cumulative) }
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The variant at spot (x, z): the same every time.
+    pub fn pick(&self, x: f32, z: f32) -> usize {
+        match &self.cumulative {
+            None => pick_variant_index(x, z, self.count),
+            Some(cumulative) => {
+                let u = (spot_hash(x, z) >> 11) as f64 / (1u64 << 53) as f64;
+                // The first variant whose running sum passes u: one of
+                // weight 0 never does.
+                let index = cumulative.partition_point(|&c| c <= u);
+                let index = index.min(self.count.saturating_sub(1));
+                // Rounding at the very end: back to the last with weight.
+                (0..=index).rev().find(|&i| cumulative[i] > if i == 0 { 0.0 } else { cumulative[i - 1] }).unwrap_or(index)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod variant_pick_tests {
+    use super::*;
+    use crate::terrain::scatter::graph::VariantShare;
+
+    fn names(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("v{i}")).collect()
+    }
+
+    fn spots() -> impl Iterator<Item = (f32, f32)> {
+        (0..200).flat_map(|x| (0..200).map(move |z| (x as f32 * 0.73 + 0.1, z as f32 * 1.31 - 50.0)))
+    }
+
+    #[test]
+    fn without_weights_variants_are_picked_as_before() {
+        let pick = VariantPick::weighted(&names(5), &[]);
+        assert!(spots().all(|(x, z)| pick.pick(x, z) == pick_variant_index(x, z, 5)));
+        // Weights all 0 are taken as none.
+        let zero: Vec<VariantShare> = names(5).into_iter().map(|name| VariantShare { name, weight: 0.0 }).collect();
+        assert_eq!(VariantPick::weighted(&names(5), &zero), VariantPick::uniform(5));
+    }
+
+    #[test]
+    fn weighted_variants_are_picked_as_often_as_their_weights_say() {
+        // v0 ×3, v1 ×1, v2 not listed, v3 at 0, v4 ×1 (by name, any order).
+        let shares = [("v4", 1.0), ("v0", 3.0), ("v1", 1.0), ("v3", 0.0)]
+            .map(|(name, weight)| VariantShare { name: name.into(), weight });
+        let pick = VariantPick::weighted(&names(5), &shares);
+        let mut counts = [0usize; 5];
+        for (x, z) in spots() {
+            counts[pick.pick(x, z)] += 1;
+        }
+        let total = counts.iter().sum::<usize>() as f32;
+        assert_eq!(counts[2], 0);
+        assert_eq!(counts[3], 0);
+        for (i, want) in [(0, 0.6), (1, 0.2), (4, 0.2)] {
+            let share = counts[i] as f32 / total;
+            assert!((share - want).abs() < 0.02, "v{i}: {share} (want {want})");
+        }
+        // The same spot, the same variant.
+        assert!(spots().all(|(x, z)| pick.pick(x, z) == pick.pick(x, z)));
+    }
 }

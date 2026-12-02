@@ -367,10 +367,16 @@ impl<G: Ground + ?Sized> Evaluator<'_, G> {
                 }
                 one(alive(points))
             }
-            NodeKind::Biome { biome } => {
+            NodeKind::Biome { biome, biomes } => {
+                let shares = super::biome_shares(biome, biomes);
                 let mut points = self.input(node, 0, rect)?;
                 for p in &mut points {
-                    p.density *= ground.biome_weight(biome, p.position[0] as f64, p.position[2] as f64).clamp(0.0, 1.0);
+                    let (x, z) = (p.position[0] as f64, p.position[2] as f64);
+                    let keep: f32 = shares
+                        .iter()
+                        .map(|(biome, weight)| weight.max(0.0) * ground.biome_weight(biome, x, z).clamp(0.0, 1.0))
+                        .sum();
+                    p.density *= keep.clamp(0.0, 1.0);
                 }
                 one(alive(points))
             }

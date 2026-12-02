@@ -237,7 +237,7 @@ impl ScatterInstances {
         let variant_count = spec.model.variants.len();
         let mut by_variant: Vec<Vec<Placement>> = (0..variant_count).map(|_| Vec::new()).collect();
         for p in placements {
-            let variant_idx = pick_variant_index(p.position[0], p.position[2], variant_count);
+            let variant_idx = spec.variants.pick(p.position[0], p.position[2]);
             by_variant[variant_idx].push(*p);
         }
 
@@ -399,8 +399,7 @@ impl ScatterInstances {
             self.colliders.remove(index);
         }
         let Placement { position: [x, y, z], yaw, .. } = self.placements.remove(index);
-        let variant_count = self.spec.model.variants.len();
-        let variant = pick_variant_index(x, z, variant_count);
+        let variant = self.spec.variants.pick(x, z);
         // Rebuilt from what is left; the GPU buffers follow on the next draw.
         let rest = Self::new(&self.spec, &self.placements);
         self.instances_by_variant = rest.instances_by_variant;
@@ -459,7 +458,6 @@ impl ScatterInstances {
         if block_distance > keep && self.colliders.iter().all(Option::is_none) {
             return 0;
         }
-        let variant_count = self.spec.model.variants.len();
         let mut changed = 0;
         for (placement, collider) in self.placements.iter().zip(self.colliders.iter_mut()) {
             let [x, y, z] = placement.position;
@@ -468,7 +466,7 @@ impl ScatterInstances {
                 None if distance <= radius => {
                     // The colliders stand and lean as the models do, at the
                     // model's own size (a scaled instance is not scaled here).
-                    let variant_idx = pick_variant_index(x, z, variant_count);
+                    let variant_idx = self.spec.variants.pick(x, z);
                     let q = placement.rotation();
                     let rotation = Rotation::from_xyzw(q.v.x, q.v.y, q.v.z, q.s);
                     let pose = Pose::from_parts(Vector::new(x, y, z), rotation);
@@ -521,9 +519,7 @@ fn build_instances_gpu(instances_by_variant: &[Vec<Packed>]) -> ScatterGpu {
 /// but not the last of more than two (typically a billboard, whose shadow
 /// would not look like the tree's) unless the view uses it too.
 pub(super) fn shadow_lod_index(distance: f32, lod_count: usize) -> usize {
-    let view = pick_lod_index(distance, lod_count);
-    let coarsest = if lod_count > 2 { lod_count - 2 } else { lod_count.saturating_sub(1) };
-    view.max((view + 1).min(coarsest))
+    shadow_tier(distance / lod_factor(), lod_count)
 }
 
 /// The tier the ray traced shadows take at `distance`: the one drawn, so
@@ -532,7 +528,29 @@ pub(super) fn shadow_lod_index(distance: f32, lod_count: usize) -> usize {
 /// flickered); but not the last of more than two (typically a
 /// billboard, whose shadow would not look like the tree's).
 pub(super) fn ray_lod_index(distance: f32, lod_count: usize) -> usize {
-    let view = pick_lod_index(distance, lod_count);
+    ray_tier(distance / lod_factor(), lod_count)
+}
+
+fn pick_lod_index(distance: f32, lod_count: usize) -> usize {
+    view_tier(distance / lod_factor(), lod_count)
+}
+
+/// How far the graphics settings move the tiers' distances out or in
+/// (read once per draw, not per cell: it is looked up in a thread local).
+fn lod_factor() -> f32 {
+    crate::core::graphics::engine().scatter_lod_factor
+}
+
+/// `shadow_lod_index` of a distance already divided by `lod_factor`.
+fn shadow_tier(scaled: f32, lod_count: usize) -> usize {
+    let view = view_tier(scaled, lod_count);
+    let coarsest = if lod_count > 2 { lod_count - 2 } else { lod_count.saturating_sub(1) };
+    view.max((view + 1).min(coarsest))
+}
+
+/// `ray_lod_index` of a distance already divided by `lod_factor`.
+fn ray_tier(scaled: f32, lod_count: usize) -> usize {
+    let view = view_tier(scaled, lod_count);
     if lod_count > 2 {
         view.min(lod_count - 2)
     } else {
@@ -540,12 +558,11 @@ pub(super) fn ray_lod_index(distance: f32, lod_count: usize) -> usize {
     }
 }
 
-fn pick_lod_index(distance: f32, lod_count: usize) -> usize {
+/// `pick_lod_index` of a distance already divided by `lod_factor`.
+fn view_tier(distance: f32, lod_count: usize) -> usize {
     if lod_count == 0 {
         return 0;
     }
-    // The graphics settings move the distances out or in.
-    let distance = distance / crate::core::graphics::engine().scatter_lod_factor;
     let max_lod = lod_count - 1;
     if distance < LOD_DIST_NEAR {
         return 0;
@@ -654,6 +671,12 @@ impl ScatterInstances {
         let gpu = gpu_borrow.as_ref().expect("gpu just initialized");
         let r = &*self.spec.model;
         let planes = ViewFrustum::planes(view_projection);
+        let factor = lod_factor();
+        let frame = self.frame;
+        let Frame { origin, extent } = frame;
+        // (tier, first instance, instances) of one variant.
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+        let mut packed_runs: Vec<raytracing::PackedRun> = Vec::new();
         for (variant_idx, variant_gpu) in gpu.variants.iter().enumerate() {
             let Some((variant_first, _)) = *variant_gpu else {
                 continue;
@@ -666,24 +689,44 @@ impl ScatterInstances {
             let Some(placed) = self.instances_by_variant.get(variant_idx) else {
                 continue;
             };
-            // (tier, first instance, instances).
-            let runs: Vec<(usize, usize, usize)> = match self.cells_by_variant.get(variant_idx) {
-                Some(cells) if !cells.is_empty() => cells
-                    .iter()
-                    .filter(|cell| ViewFrustum::is_sphere_visible(&planes, cell.center, cell.radius))
-                    .filter(|cell| !grass || (cell.center - eye).magnitude() - cell.radius < RAY_TRACED_GRASS_DISTANCE)
-                    .map(|cell| {
-                        let tier = ray_lod_index((cell.center - eye).magnitude(), tiers);
-                        (tier, cell.start as usize, cell.count as usize)
-                    })
-                    .collect(),
-                _ if grass && (self.center - eye).magnitude() > RAY_TRACED_GRASS_DISTANCE => Vec::new(),
-                _ => vec![(ray_lod_index((self.center - eye).magnitude(), tiers), 0, placed.len())],
-            };
-            for (tier, start, count) in runs {
-                let Some(transforms) = placed.get(start..start + count) else {
+            runs.clear();
+            match self.cells_by_variant.get(variant_idx) {
+                Some(cells) if !cells.is_empty() => {
+                    for cell in cells {
+                        if !ViewFrustum::is_sphere_visible(&planes, cell.center, cell.radius) {
+                            continue;
+                        }
+                        let distance = (cell.center - eye).magnitude();
+                        if grass && distance - cell.radius >= RAY_TRACED_GRASS_DISTANCE {
+                            continue;
+                        }
+                        let tier = ray_tier(distance / factor, tiers);
+                        let (start, count) = (cell.start as usize, cell.count as usize);
+                        // Neighbouring cells of a tier: one run.
+                        match runs.last_mut() {
+                            Some((last, first, n)) if *last == tier && *first + *n == start => *n += count,
+                            _ => runs.push((tier, start, count)),
+                        }
+                    }
+                }
+                _ if grass && (self.center - eye).magnitude() > RAY_TRACED_GRASS_DISTANCE => {}
+                _ => runs.push((ray_lod_index((self.center - eye).magnitude(), tiers), 0, placed.len())),
+            }
+            for tier in 0..tiers {
+                if !runs.iter().any(|run| run.0 == tier) {
                     continue;
-                };
+                }
+                // The tier's runs, handed over together: the material, the
+                // structure and the surface record are looked up once.
+                packed_runs.clear();
+                packed_runs.extend(runs.iter().filter(|run| run.0 == tier).map(|&(_, start, count)| raytracing::PackedRun {
+                    page: gpu.slice.page(),
+                    start: gpu.slice.start() + variant_first + start as u32,
+                    count: count as u32,
+                    parent: *parent_transform,
+                    origin,
+                    extent,
+                }));
                 for sub in &kind.lods[tier].submeshes {
                     let material = kind.model.material(sub.material_index);
                     let (shadows, visibility) = match material {
@@ -708,18 +751,12 @@ impl ScatterInstances {
                         .and_then(|material| raytracing::Cutout::of(material, 24))
                         .map(|cutout| cutout.wind_scaled(self.spec.wind));
                     let look = raytracing::Look::of(material, Some(24));
-                    let frame = self.frame;
-                    let Frame { origin, extent } = frame;
-                    let run = raytracing::PackedRun {
-                        page: gpu.slice.page(),
-                        start: gpu.slice.start() + variant_first + start as u32,
-                        count: count as u32,
-                        parent: *parent_transform,
-                        origin,
-                        extent,
-                    };
-                    raytracing::add_packed_runs(geometry, cutout, &look, &[run], || {
-                        transforms.iter().map(move |t| parent_transform * packed::matrix(t, &frame))
+                    let runs = &runs;
+                    raytracing::add_packed_runs(geometry, cutout, &look, &packed_runs, || {
+                        runs.iter()
+                            .filter(move |run| run.0 == tier)
+                            .flat_map(move |&(_, start, count)| placed[start..start + count].iter())
+                            .map(move |t| parent_transform * packed::matrix(t, &frame))
                     });
                 }
             }
@@ -822,58 +859,78 @@ impl ScatterInstances {
             (Some((pass, runs)), LodChoice::PerCell { .. }) if in_pass && *pass == current_pass() => Some(runs),
             _ => None,
         };
-        // (tier, first instance, instances) of what is drawn.
-        let mut runs: Vec<(usize, u32, u32)> = Vec::new();
+        // What is drawn, gathered first and then drawn by material: the
+        // variants of a pack share their materials (bark, leaves), so each
+        // is set up once rather than once per variant.
+        // (variant, tier, first instance, instances) of the CPU's runs.
+        let mut runs: Vec<(usize, usize, u32, u32)> = Vec::new();
+        let mut variant_runs: Vec<(usize, u32, u32)> = Vec::new();
+        // (material key, variant, tier, submesh); key 0: no material of
+        // its own (the fallback, set up every time).
+        let mut items: Vec<(usize, usize, usize, usize)> = Vec::new();
         for (variant_idx, variant_gpu_opt) in gpu.variants.iter().enumerate() {
-            let Some((first, instance_count)) = *variant_gpu_opt else { continue };
+            let Some((_, instance_count)) = *variant_gpu_opt else { continue };
             let kind = &r.variants[variant_idx];
             let tiers = kind.lods.len();
-            runs.clear();
             if culled.is_none() {
-                self.cell_runs(variant_idx, tiers, instance_count, lod, planes.as_ref(), reach, &mut runs);
+                variant_runs.clear();
+                self.cell_runs(variant_idx, tiers, instance_count, lod, planes.as_ref(), reach, &mut variant_runs);
+                runs.extend(variant_runs.iter().map(|&(tier, start, count)| (variant_idx, tier, start, count)));
             }
             for lod_idx in 0..tiers {
                 let drawn = match culled {
                     Some(culled) => culled.iter().any(|run| run.0 == variant_idx && run.1 == lod_idx),
-                    None => runs.iter().any(|run| run.0 == lod_idx),
+                    None => variant_runs.iter().any(|run| run.0 == lod_idx),
                 };
                 if !drawn {
                     continue;
                 }
-                let lod = &kind.lods[lod_idx];
-                for (submesh, sub) in lod.submeshes.iter().enumerate() {
-                    let fallback;
-                    let material = match kind.model.material(sub.material_index) {
-                        Some(material) => material,
-                        None => {
-                            fallback = Material::standard();
-                            &fallback
-                        }
-                    };
-                    if depth_only && shadow_pass && !material.shadows {
-                        continue;
-                    }
-                    let (shader, desc) = if prepassed && material.is_cutout() {
-                        (material.program(Pipeline::InstancedPrepassed), &equal_desc)
-                    } else {
-                        (material.program(pipeline), &desc)
-                    };
-                    use_program(&shader, desc);
-                    material.bind(&shader);
-                    sub.bind();
-                    if let Some(culled) = culled {
-                        let submesh = submesh as u32;
-                        for &(_, _, job) in culled.iter().filter(|run| run.0 == variant_idx && run.1 == lod_idx) {
-                            cull::draw(current_pass(), job, submesh, 1);
-                        }
-                        continue;
-                    }
-                    gpu.slice.bind(1);
-                    let base = gpu.slice.start() + first;
-                    for &(_, start, count) in runs.iter().filter(|run| run.0 == lod_idx) {
-                        gfx::draw_indexed_instanced(0, sub.index_count, 0, base + start, count);
-                    }
+                for (submesh, sub) in kind.lods[lod_idx].submeshes.iter().enumerate() {
+                    let key = kind.model.material(sub.material_index).map_or(0, |m| m as *const Material as usize);
+                    items.push((key, variant_idx, lod_idx, submesh));
                 }
+            }
+        }
+        // Stable: within a material, the variants keep their order.
+        items.sort_by_key(|item| item.0);
+        let mut bound: Option<usize> = None;
+        for &(key, variant_idx, lod_idx, submesh) in &items {
+            let Some((first, _)) = gpu.variants[variant_idx] else { continue };
+            let kind = &r.variants[variant_idx];
+            let sub = &kind.lods[lod_idx].submeshes[submesh];
+            let fallback;
+            let material = match kind.model.material(sub.material_index) {
+                Some(material) => material,
+                None => {
+                    fallback = Material::standard();
+                    &fallback
+                }
+            };
+            if depth_only && shadow_pass && !material.shadows {
+                continue;
+            }
+            if key == 0 || bound != Some(key) {
+                let (shader, desc) = if prepassed && material.is_cutout() {
+                    (material.program(Pipeline::InstancedPrepassed), &equal_desc)
+                } else {
+                    (material.program(pipeline), &desc)
+                };
+                use_program(&shader, desc);
+                material.bind(&shader);
+                bound = Some(key);
+            }
+            sub.bind();
+            if let Some(culled) = culled {
+                let submesh = submesh as u32;
+                for &(_, _, job) in culled.iter().filter(|run| run.0 == variant_idx && run.1 == lod_idx) {
+                    cull::draw(current_pass(), job, submesh, 1);
+                }
+                continue;
+            }
+            gpu.slice.bind(1);
+            let base = gpu.slice.start() + first;
+            for &(_, _, start, count) in runs.iter().filter(|run| run.0 == variant_idx && run.1 == lod_idx) {
+                gfx::draw_indexed_instanced(0, sub.index_count, 0, base + start, count);
             }
         }
     }
@@ -908,6 +965,7 @@ impl ScatterInstances {
         let cells = self.cells_by_variant.get(variant);
         match (lod, planes, cells) {
             (LodChoice::PerCell { eye, shadow }, Some(planes), Some(cells)) if !cells.is_empty() => {
+                let factor = lod_factor();
                 for cell in cells {
                     let visible = ViewFrustum::is_sphere_visible(planes, cell.center, cell.radius);
                     ViewFrustum::count(Culled::ScatterCell, visible);
@@ -920,12 +978,8 @@ impl ScatterInstances {
                             continue;
                         }
                     }
-                    let distance = (cell.center - eye).magnitude();
-                    let tier = if shadow {
-                        shadow_lod_index(distance, tiers)
-                    } else {
-                        pick_lod_index(distance, tiers)
-                    };
+                    let distance = (cell.center - eye).magnitude() / factor;
+                    let tier = if shadow { shadow_tier(distance, tiers) } else { view_tier(distance, tiers) };
                     // Neighbouring cells of a tier: one draw.
                     match runs.last_mut() {
                         Some((last, start, count)) if *last == tier && *start + *count == cell.start => {
@@ -1025,13 +1079,13 @@ impl ScatterInstances {
             return;
         }
         let pass = current_pass();
-        for (index, (block, _)) in blocks.iter().enumerate() {
-            let mine: Vec<CulledRun> = owners
-                .iter()
-                .zip(&culled)
-                .filter(|((owner, _, _), _)| *owner == index)
-                .map(|(&(_, variant, tier), &job)| (variant, tier, job))
-                .collect();
+        // Each block's runs, in one pass over the jobs (not one per block:
+        // blocks times jobs grew with every variant).
+        let mut by_block: Vec<Vec<CulledRun>> = vec![Vec::new(); blocks.len()];
+        for (&(owner, variant, tier), &job) in owners.iter().zip(&culled) {
+            by_block[owner].push((variant, tier, job));
+        }
+        for ((block, _), mine) in blocks.iter().zip(by_block) {
             if matches!(block.spec.range, ScatterRange::Detail { .. }) {
                 *block.culled.borrow_mut() = Some((pass, mine));
             }

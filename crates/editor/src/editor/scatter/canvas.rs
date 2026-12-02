@@ -225,8 +225,24 @@ fn summary(kind: &NodeKind) -> String {
         NodeKind::Slope { min, max, .. } => format!("{}–{}°", n(*min), n(*max)),
         NodeKind::Height { min, max, .. } => format!("{}–{} m", n(*min), n(*max)),
         NodeKind::Clearance { feature, distance, .. } => tr!("scatter.summary.clearance", distance = n(*distance), feature = if feature.is_empty() { "?" } else { feature }),
-        NodeKind::Biome { biome } if biome.is_empty() => tr!("scatter.summary.no_biome").into(),
-        NodeKind::Biome { biome } => biome.clone(),
+        NodeKind::Biome { biome, biomes } => {
+            let shares = graph::biome_shares(biome, biomes);
+            if shares.is_empty() {
+                tr!("scatter.summary.no_biome").into()
+            } else {
+                // The first three; the rest counted (the inspector lists all).
+                let mut text = shares
+                    .iter()
+                    .take(3)
+                    .map(|(biome, weight)| if *weight == 1.0 { biome.to_string() } else { format!("{biome} {}", n(*weight)) })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if shares.len() > 3 {
+                    text += &format!(" +{}", shares.len() - 3);
+                }
+                text
+            }
+        }
         NodeKind::WorldChance { tag } if tag.is_empty() => tr!("scatter.summary.untagged").into(),
         NodeKind::WorldChance { tag } => tr!("scatter.summary.tag", tag = tag),
         NodeKind::Noise { wavelength, threshold, .. } => tr!("scatter.summary.noise", wavelength = n(*wavelength), kept = n(1.0 - threshold)),

@@ -134,10 +134,15 @@ impl WorldMap {
 /// the next frame. At least one column is added per frame.
 const UPLOAD_BUDGET: Duration = Duration::from_millis(2);
 
-/// How many layer-on-chunk plantings happen per frame. Spreads the collider
-/// work out when a scatter layer is added to (or changed on) an already
-/// loaded terrain, instead of stalling one frame on every chunk at once.
+/// How many layer-on-chunk plantings happen per frame at least, and the
+/// main-thread time after which no more start. Spreads the collider work
+/// out when a scatter layer is added to (or changed on) an already loaded
+/// terrain, instead of stalling one frame on every chunk at once. A
+/// planting of no models (most chunks above or below the ground) does not
+/// count towards the number: with seven landscape outputs, the far models
+/// waited seconds for the empty ones after a long flight.
 const SCATTER_PLANTINGS_PER_FRAME: usize = 4;
+const SCATTER_PLANTING_BUDGET: Duration = Duration::from_millis(2);
 
 /// How far from the camera scattered instances (trees, rocks) have their
 /// colliders, metres on the ground; further out they have none, which
@@ -824,6 +829,7 @@ impl Terrain {
         self.planting.receive();
         let specs = self.scatter.specs();
         let mut planted = 0;
+        let started = Instant::now();
         for chunk_entity in entity.get_children_mut() {
             let Some(column) = chunk_entity.get_own_component::<TerrainChunk>().map(TerrainChunk::column) else {
                 continue;
@@ -857,7 +863,7 @@ impl Terrain {
                 unplanted_columns.insert(column);
             }
             for (spec, present) in specs.iter().zip(present) {
-                if present || planted >= SCATTER_PLANTINGS_PER_FRAME {
+                if present || (planted >= SCATTER_PLANTINGS_PER_FRAME && started.elapsed() >= SCATTER_PLANTING_BUDGET) {
                     continue;
                 }
                 let Some(chunk) = chunk_entity.get_own_component::<TerrainChunk>() else {
@@ -886,7 +892,9 @@ impl Terrain {
                     instances.sync_colliders(around, COLLIDER_RADIUS, &mut scene.physics_engine);
                 }
                 chunk_entity.add_component(instances);
-                planted += 1;
+                if !points.is_empty() {
+                    planted += 1;
+                }
             }
         }
         planted_columns.retain(|column| !unplanted_columns.contains(column));
@@ -907,6 +915,7 @@ impl Terrain {
         let Some(source) = self.source.clone() else {
             return;
         };
+        self.planting.set_eye(eye.x, eye.z);
         let specs = self.scatter.detail_specs();
         let range = |spec: &ScatterSpec| match spec.range {
             ScatterRange::Detail { distance } => distance,

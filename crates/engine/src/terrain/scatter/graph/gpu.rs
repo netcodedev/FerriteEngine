@@ -37,8 +37,10 @@ pub enum Channel {
     Height,
     /// `Ground::chance`, at the ground's height.
     Chance(String),
-    /// `Ground::biome_weight`, clamped to 0..1.
-    Biome(String),
+    /// A `Filter: Biome`'s keep factor: the weighted sum of
+    /// `Ground::biome_weight` (each clamped to 0..1) of its biomes
+    /// (`biome_shares`), clamped to 0..1, as `evaluate` works it out.
+    Biome(Vec<(String, f32)>),
     /// `Ground::distance` to a feature (`FAR` for none in reach).
     Distance(String),
     /// The `Noise` node's noise, 0..1 (before its threshold).
@@ -225,7 +227,10 @@ impl GpuPlan {
                 distance: *distance,
                 soft: *soft,
             },
-            NodeKind::Biome { biome } => Op::Mask { channel: self.channel(Channel::Biome(biome.clone())) },
+            NodeKind::Biome { biome, biomes } => {
+                let shares = super::biome_shares(biome, biomes).into_iter().map(|(b, w)| (b.to_string(), w)).collect();
+                Op::Mask { channel: self.channel(Channel::Biome(shares)) }
+            }
             NodeKind::WorldChance { tag } => Op::Mask { channel: self.channel(Channel::Chance(tag.clone())) },
             NodeKind::Noise { wavelength, threshold, softness, seed, .. } => Op::Noise {
                 channel: self.channel(Channel::Noise { wavelength: *wavelength, seed: *seed }),
@@ -503,7 +508,11 @@ impl GroundBake {
                     values[c * per + index] = match channel {
                         Channel::Height => heights[index],
                         Channel::Chance(tag) => ground.chance(tag, x, heights[index], z).clamp(0.0, 1.0),
-                        Channel::Biome(biome) => ground.biome_weight(biome, x, z).clamp(0.0, 1.0),
+                        Channel::Biome(shares) => shares
+                            .iter()
+                            .map(|(biome, weight)| weight.max(0.0) * ground.biome_weight(biome, x, z).clamp(0.0, 1.0))
+                            .sum::<f32>()
+                            .clamp(0.0, 1.0),
                         Channel::Distance(feature) => ground.distance(feature, x, z).min(FAR),
                         Channel::Noise { .. } => (noise.as_ref().expect("made above").at(x, z) as f32 * 0.5 + 0.5).clamp(0.0, 1.0),
                         Channel::Tint(component) => {
@@ -583,6 +592,7 @@ mod tests {
         let random = graph.add(NodeKind::RandomPoints { per_hectare: crate::core::graphics::Param::Fixed(4000.0), seed: 9, world_seed: false });
         let merge = graph.add(NodeKind::Merge);
         let mut spawn = super::super::SpawnMesh {
+            variants: Vec::new(),
             asset: None,
             model: "grass".into(),
             range: super::super::SpawnRange::Detail { distance: crate::core::graphics::Param::Fixed(60.0) },

@@ -176,6 +176,41 @@ pub struct SpawnMesh {
     /// settings lower a fixed value further (`scatter.detail_density`).
     #[serde(default = "full", skip_serializing_if = "is_full")]
     pub density: Param<f32>,
+    /// Which of the model's variants are planted how often: each listed
+    /// one by its weight relative to the others, the ones not listed never.
+    /// Empty: all equally. Ignored when `asset` names one variant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<VariantShare>,
+}
+
+/// One biome of a `Filter: Biome` and how much of the density it keeps
+/// there, 0..1.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct BiomeShare {
+    pub biome: String,
+    pub weight: f32,
+}
+
+/// The biomes of a `Filter: Biome` with their weights: the list, or the
+/// single `biome` of an older file at weight 1.
+pub fn biome_shares<'a>(biome: &'a str, biomes: &'a [BiomeShare]) -> Vec<(&'a str, f32)> {
+    if biomes.is_empty() {
+        if biome.is_empty() {
+            Vec::new()
+        } else {
+            vec![(biome, 1.0)]
+        }
+    } else {
+        biomes.iter().map(|share| (share.biome.as_str(), share.weight)).collect()
+    }
+}
+
+/// One variant of a `Spawn mesh`'s model and how often it is planted,
+/// relative to the others listed.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct VariantShare {
+    pub name: String,
+    pub weight: f32,
 }
 
 impl SpawnMesh {
@@ -271,10 +306,17 @@ pub enum NodeKind {
         #[serde(default)]
         world_seed: bool,
     },
-    /// Multiplies the density by how much of the world's biome `biome` there
-    /// is at the point (`TerrainSource::scatter_biome_weight`): 1 inside it,
-    /// fading at its borders, 0 elsewhere.
-    Biome { biome: String },
+    /// Multiplies the density by how much the point's biomes allow: the sum,
+    /// over `biomes`, of each one's weight times how much of that biome there
+    /// is at the point (`TerrainSource::scatter_biome_weight`: 1 inside it,
+    /// fading at its borders, 0 elsewhere), at most 1. Files from before the
+    /// list name one biome in `biome` (weight 1); see `biome_shares`.
+    Biome {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        biome: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        biomes: Vec<BiomeShare>,
+    },
     /// Keeps points at least `distance` metres from the world's `feature`
     /// (`TerrainSource::scatter_distance`: houses, power lines, ...), their
     /// density fading in over `soft` metres beyond.
@@ -389,9 +431,9 @@ impl NodeKind {
                  their size, `threshold` how much stays bare, `softness` how gently patches end. With `world seed` they change with the world."
             }
             NodeKind::Biome { .. } => {
-                "Keeps points in one of the world's biomes: multiplies their density by how much of that \
-                 `biome` there is (1 inside, fading at its borders). Start a graph with it to make it a \
-                 graph for that biome."
+                "Keeps points in the world's biomes it lists, each with its own weight: multiplies their \
+                 density by the weight of the biome they stand in (0 drops them, 1 keeps them all). At a \
+                 border the biomes' weights blend. One node can say \"oaks: forest 1, plains 0.15\"."
             }
             NodeKind::Clearance { .. } => {
                 "Keeps the ground clear around one of the world's features (houses, power lines, poles, \
@@ -428,7 +470,8 @@ impl NodeKind {
                 "Plants its `model` at every point that arrives. Landscape `range`: over all loaded ground, \
                  with colliders and far pictures (trees). Detail: only within `distance` of the camera \
                  (grass), fading away over the last `fade` of it as the `fade mode` says: shrink, or thin \
-                 out."
+                 out. A model with several variants plants them all alike, or each as often as its variant \
+                 weight says (0: never)."
             }
         }
     }
@@ -604,6 +647,7 @@ impl ScatterGraph {
                 fade: default_fade(),
                 fade_mode: FadeMode::Shrink,
                 density: full(),
+                variants: Vec::new(),
             }),
         ])
     }

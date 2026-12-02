@@ -292,6 +292,7 @@ impl Scatter {
                     normals_up: spawn.normals_up.clamp(0.0, 1.0),
                     fade: spawn.fade.high().clamp(0.0, 1.0),
                     fade_mode: spawn.fade_mode,
+                    variants: VariantPick::weighted(&output.model.variant_names(), &spawn.variants),
                 };
                 // The same graph twice would plant the very same; once.
                 if !specs.iter().any(|s| s.same_as(&spec)) {

@@ -71,6 +71,12 @@ slope, height, a density value 0..1 and a random seed.
   and clearings instead of an even carpet.
 - `Density cut` — keep a point if its density > its random number (the
   step that turns soft values into "there or not").
+- `Biome` — keep points in the biomes it lists, each with a weight 0..1
+  (2026-12-01): the density is multiplied by Σ weight × share of that
+  biome at the point (`TerrainSource::scatter_biome_weight`), at most 1,
+  so species blend at biome borders. "Oaks: Forest 1, Plains 0.15" is one
+  node. Older files name one `biome` (weight 1) and still load; the first
+  edit turns them into the list.
 - `Keep away from` — drop points near the output of another graph or node
   (radius): no grass in rocks, bushes not inside tree trunks.
 
@@ -113,6 +119,27 @@ heights within millimetres, and where a mask fades a point at its very
 edge may go the other way. Sparse outputs (a few trees per chunk) stay on
 the CPU, which is quicker for them, and so do graphs with
 `KeepAwayFrom`, which looks at other points.
+
+### Biome-dependent placement (2026-12-01)
+
+Black Start's foliage packs (oak, maple, birch, pine, fir, bushes, lilac,
+grass, clover, daisies, undergrowth) are placed by biome: one chain per
+species, each starting with a weighted `Filter: Biome`, and an
+`Output: Spawn mesh` whose `variants` list says how often each variant of
+the pack is planted (e.g. many large oaks, few saplings; only the dry grass
+clumps on the steppe).
+
+- `SpawnMesh::variants`: `[(name, weight)]`; listed variants by their
+  weight relative to each other, unlisted ones never; empty = all alike.
+  Ignored when the asset reference names one variant (`part`).
+- The pick per spot is `VariantPick` (`terrain/scatter/model.rs`), used
+  for near instances, colliders, felling and far impostors alike. Without
+  weights it is the old `pick_variant_index`, so existing worlds keep
+  their trees.
+- Inspector: `Filter: Biome` shows a weight slider per biome of the loaded
+  world (`biome <name>`; 0 = not listed); `Spawn mesh` one per variant of
+  its model (`variant <name>`; all at 1 = alike). The MCP edit tool sets
+  the same names.
 
 ### Two ranges: detail and landscape
 

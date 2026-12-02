@@ -54,6 +54,7 @@ fn grass() -> NodeKind {
         fade: 0.2.into(),
         fade_mode: FadeMode::Shrink,
         density: 1.0.into(),
+        variants: Vec::new(),
     })
 }
 
@@ -654,7 +655,7 @@ impl Ground for Biomes {
 fn the_biome_filter_keeps_its_biome_and_fades_at_the_border() {
     let rect = Rect::new(0.0, 0.0, 20.0, 20.0);
     let forest = |cut: bool| {
-        let mut kinds = vec![surface(0.5), NodeKind::Biome { biome: "Forest".into() }];
+        let mut kinds = vec![surface(0.5), NodeKind::Biome { biome: "Forest".into(), biomes: Vec::new() }];
         if cut {
             kinds.push(NodeKind::DensityCut { multiplier: 1.0 });
         }
@@ -668,8 +669,52 @@ fn the_biome_filter_keeps_its_biome_and_fades_at_the_border() {
     let band = |ps: &[Placement]| ps.iter().filter(|p| (9.0..11.0).contains(&p.position[0])).count();
     assert!(band(&forest(true)) < band(&all));
     // An unknown biome: nothing.
-    let none = ScatterGraph::chain([surface(1.0), NodeKind::Biome { biome: "Desert".into() }, grass()]);
+    let none = ScatterGraph::chain([surface(1.0), NodeKind::Biome { biome: "Desert".into(), biomes: Vec::new() }, grass()]);
     assert!(placed(&none, &Biomes, rect).is_empty());
+}
+
+fn biomes(shares: &[(&str, f32)]) -> NodeKind {
+    NodeKind::Biome {
+        biome: String::new(),
+        biomes: shares.iter().map(|(biome, weight)| BiomeShare { biome: biome.to_string(), weight: *weight }).collect(),
+    }
+}
+
+#[test]
+fn the_biome_filter_weighs_each_biome_of_its_list() {
+    let rect = Rect::new(0.0, 0.0, 20.0, 40.0);
+    let graph = |shares: &[(&str, f32)]| {
+        ScatterGraph::chain([surface(0.25), biomes(shares), NodeKind::DensityCut { multiplier: 1.0 }, grass()])
+    };
+    let count = |ps: &[Placement], from: f32, to: f32| ps.iter().filter(|p| (from..to).contains(&p.position[0])).count() as f32;
+    // Forest all, plains a quarter: away from the border (9..13), a
+    // quarter as many on the plains.
+    let both = placed(&graph(&[("Forest", 1.0), ("Plains", 0.25)]), &Biomes, rect);
+    let (forest, plains) = (count(&both, 0.0, 8.0), count(&both, 12.0, 20.0));
+    assert!(forest > 1000.0, "{forest}");
+    let share = plains / forest;
+    assert!((0.2..0.3).contains(&share), "plains / forest = {share}");
+    // Forest alone is the same as the old single biome.
+    let old = ScatterGraph::chain([surface(0.25), NodeKind::Biome { biome: "Forest".into(), biomes: Vec::new() }, NodeKind::DensityCut { multiplier: 1.0 }, grass()]);
+    assert_eq!(spots(&placed(&graph(&[("Forest", 1.0)]), &Biomes, rect)), spots(&placed(&old, &Biomes, rect)));
+    // Across the border the weights blend: no gap, no pile-up.
+    let border = count(&both, 9.5, 12.5) / 3.0;
+    assert!(border < forest / 8.0 * 1.15 && border > plains / 8.0 * 0.85, "border {border}");
+}
+
+#[test]
+fn biome_filters_of_old_files_load_and_turn_into_lists_when_edited() {
+    let mut kind: NodeKind = ron::from_str(r#"Biome(biome: "Forest")"#).unwrap();
+    assert_eq!(kind, NodeKind::Biome { biome: "Forest".into(), biomes: Vec::new() });
+    assert!(kind.set_property("biome Plains", &PropertyValue::Float(0.5)));
+    assert_eq!(kind, biomes(&[("Forest", 1.0), ("Plains", 0.5)]));
+    // Weight 0 takes a biome off the list.
+    assert!(kind.set_property("biome Forest", &PropertyValue::Float(0.0)));
+    assert_eq!(kind, biomes(&[("Plains", 0.5)]));
+    let text = ron::to_string(&kind).unwrap();
+    assert!(!text.contains("biome:\"\"") && text.contains("Plains"), "{text}");
+    assert!(kind.set_property("biome Swamp", &PropertyValue::Float(1.0)));
+    assert_eq!(kind, biomes(&[("Plains", 0.5), ("Swamp", 1.0)]));
 }
 
 /// A wall along x = 10 ("houses"); nothing else in reach.
@@ -886,3 +931,20 @@ fn a_graph_with_bound_values_round_trips_and_old_graphs_load() {
     assert!(!old.contains("density"), "{old}");
     assert_eq!(ScatterGraph::from_ron(&old).unwrap(), ScatterGraph::chain([surface(1.0), grass()]));
 }
+
+#[test]
+fn the_gpu_plan_weighs_the_biome_list_as_the_graph_does() {
+    let rect = Rect::new(0.0, 0.0, 20.0, 40.0);
+    let graph = ScatterGraph::chain([surface(0.25), biomes(&[("Forest", 1.0), ("Plains", 0.25)]), NodeKind::DensityCut { multiplier: 1.0 }, grass()]);
+    let output = graph.nodes.last().unwrap().id;
+    let cpu = placed(&graph, &Biomes, rect);
+    let plan = gpu::GpuPlan::compile(&graph, output, rect).unwrap();
+    let on_gpu = plan.run_on_cpu(&plan.bake(&Biomes));
+    let count = |ps: &[Placement], from: f32, to: f32| ps.iter().filter(|p| (from..to).contains(&p.position[0])).count();
+    for (from, to) in [(0.0, 8.0), (12.0, 20.0), (8.0, 12.0)] {
+        let (a, b) = (count(&cpu, from, to), count(&on_gpu, from, to));
+        // Where the mask is read between samples, a point at its edge may go the other way.
+        assert!(a.abs_diff(b) * 50 <= a.max(50), "{from}..{to}: {a} on the CPU, {b} by the plan");
+    }
+}
+

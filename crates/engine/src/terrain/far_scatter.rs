@@ -38,7 +38,7 @@ use super::{
     scatter::graph::{evaluate, Ground, NodeId, Rect, ScatterGraph},
     columns::{ColumnMap, COLUMNS_GLSL},
     horizon::{self, HeightGrid, SINK},
-    scatter::{impostor::{self, FRAMES}, pick_variant_index, spot_key, Scatter, ScatterModel, ScatterSpec},
+    scatter::{impostor::{self, FRAMES}, spot_key, Scatter, ScatterModel, ScatterSpec, VariantPick},
     shaders::HAZE_GLSL,
     source::TerrainSource,
     CHUNK_SIZE,
@@ -52,7 +52,7 @@ struct Layer {
     graph: Arc<ScatterGraph>,
     output: NodeId,
     salt: u64,
-    variants: usize,
+    variants: VariantPick,
 }
 
 impl Layer {
@@ -61,7 +61,7 @@ impl Layer {
             graph: spec.graph.clone(),
             output: spec.output,
             salt: spec.salt,
-            variants: spec.model.variant_count(),
+            variants: spec.variants.clone(),
         }
     }
 }
@@ -185,14 +185,14 @@ fn place(
                     if py.is_nan() || (!removed.is_empty() && removed.contains(&(layer.salt, spot_key(px, pz)))) {
                         continue;
                     }
-                    let variant = pick_variant_index(px, pz, layer.variants);
+                    let variant = layer.variants.pick(px, pz);
                     // A picture can only grow as a whole: by the height.
                     slots[variant].push([px, py - SINK, pz, p.yaw, scale * p.scale[1]]);
                 }
             }
         }
     };
-    let empty = || -> Placed { layers.iter().map(|l| vec![Vec::new(); l.variants.max(1)]).collect() };
+    let empty = || -> Placed { layers.iter().map(|l| vec![Vec::new(); l.variants.count().max(1)]).collect() };
     let parts: Vec<Placed> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|t| {
@@ -557,7 +557,7 @@ mod tests {
     fn test_layer(salt: u64, variants: usize) -> Layer {
         let graph = ScatterGraph::random_layer(None, THIRTY_PER_COLUMN, "", salt);
         let output = graph.outputs().next().unwrap().0;
-        Layer { graph: Arc::new(graph), output, salt, variants }
+        Layer { graph: Arc::new(graph), output, salt, variants: VariantPick::uniform(variants) }
     }
 
     /// `place` as it was before scatter graphs, for one layer: spots,
@@ -589,7 +589,7 @@ mod tests {
                     if grow >= source.far_scatter_chance("", px as f64, pz as f64, height) {
                         continue;
                     }
-                    slots[pick_variant_index(px, pz, variants)].push([px, height - SINK, pz, turn, scale]);
+                    slots[crate::terrain::scatter::pick_variant_index(px, pz, variants)].push([px, height - SINK, pz, turn, scale]);
                 }
             }
         }
