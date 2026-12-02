@@ -100,6 +100,19 @@ impl Camera {
     pub fn get_matrix(&self) -> Matrix4<f32> {
         self.matrix
     }
+
+    /// The view's rotation alone (the eye at the origin), in f64: the
+    /// view matrix of camera-relative rendering (see
+    /// `renderer::camera_relative`).
+    pub fn rotation_f64(&self) -> Matrix4<f64> {
+        let (sin_pitch, cos_pitch) = (self.pitch.0 as f64).sin_cos();
+        let (sin_yaw, cos_yaw) = (self.yaw.0 as f64).sin_cos();
+        Matrix4::look_to_rh(
+            Point3::origin(),
+            Vector3::new(cos_pitch * cos_yaw, sin_pitch, cos_pitch * sin_yaw).normalize(),
+            Vector3::unit_y(),
+        )
+    }
 }
 
 pub struct Projection {
@@ -143,6 +156,11 @@ impl Projection {
 
     pub fn get_matrix(&self) -> Matrix4<f32> {
         self.matrix
+    }
+
+    /// The projection worked out in f64 (see `Camera::rotation_f64`).
+    pub fn matrix_f64(&self) -> Matrix4<f64> {
+        perspective(Rad(self.fovy.0 as f64), self.aspect as f64, self.znear as f64, self.zfar as f64)
     }
 
     /// Use when rendering into a sub-rectangle of the window (e.g. the

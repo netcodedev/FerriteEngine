@@ -1,3 +1,4 @@
+pub mod camera_relative;
 pub mod debug_views;
 pub mod depth_pass;
 pub mod framebuffer;

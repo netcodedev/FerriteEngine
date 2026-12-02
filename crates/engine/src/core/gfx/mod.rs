@@ -961,8 +961,13 @@ impl Program {
     }
 
     pub fn labelled(vertex: &str, fragment: &str, label: &str) -> Option<Self> {
+        // Camera-relative clip space for the stages that use it.
+        use crate::core::renderer::camera_relative::with_helper;
+        let vertex = with_helper(vertex);
+        let vertex = vertex.as_ref();
         let fragment = with_ray_queries(fragment);
-        let fragment = fragment.as_ref();
+        let fragment = with_helper(fragment.as_ref()).into_owned();
+        let fragment = fragment.as_str();
         dump_program(vertex, fragment, label);
         match device().create_program(vertex, fragment, label) {
             Ok(raw) => Some(Program { raw, serial: next_program_serial(), pipelines: RefCell::new(Vec::new()) }),

@@ -3,6 +3,7 @@ use cgmath::{Deg, EuclideanSpace, Matrix4, Point3, Rad};
 use crate::core::{
     camera::{Camera, CameraController, Projection},
     entity::Entity,
+    renderer::camera_relative::CameraView,
     scene::{scene_file::ComponentData, Scene},
 };
 
@@ -53,6 +54,18 @@ impl CameraComponent {
 
     pub fn get_view_projection(&self) -> Matrix4<f32> {
         self.projection.get_matrix() * self.camera.get_matrix()
+    }
+
+    /// `get_view_projection` with its camera-relative form, exact: the
+    /// projection times the view's rotation, in f64, around the eye (see
+    /// `renderer::camera_relative`).
+    pub fn relative_view(&self) -> CameraView {
+        let relative = self.projection.matrix_f64() * self.camera.rotation_f64();
+        CameraView {
+            world: self.get_view_projection(),
+            relative: relative.cast().expect("f64 fits f32"),
+            origin: self.camera.get_eye_position(),
+        }
     }
 }
 
