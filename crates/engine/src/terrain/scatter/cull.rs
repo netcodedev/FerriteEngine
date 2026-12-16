@@ -63,13 +63,16 @@ const RANGE_MARGIN: f32 = 0.05;
 
 const SHADER: &str = r#"#version 460 core
 layout(local_size_x = 64) in;
+const float RANGE_MARGIN = 0.05;
 struct Job {
     mat4 parent;
     // xyz: the block's frame origin; w: the detail range (0: none).
     vec4 origin;
     // xyz: the frame's extent; w: an instance's sphere radius.
     vec4 extent;
-    // x, z: the camera; y: the sphere's centre above the instance's base.
+    // x, z: the camera; y: the sphere's centre above the instance's base;
+    // w: the share of the range over which the instances thin out (0:
+    // they shrink instead, in the vertex shader).
     vec4 eyeLift;
     // First instance in the page, instances, the job's first thread,
     // its group's first command.
@@ -185,8 +188,23 @@ bool kept(uint job, uint from) {
     vec3 base = jobs[job].origin.xyz + vec3(xz.x, y, xz.y) * jobs[job].extent.xyz;
     vec3 pivot = (jobs[job].parent * vec4(base, 1.0)).xyz;
     float range = jobs[job].origin.w;
-    if (range > 0.0 && distance(pivot.xz, jobs[job].eyeLift.xz) >= range) {
+    float d = distance(pivot.xz, jobs[job].eyeLift.xz);
+    if (range > 0.0 && d >= range) {
         return false;
+    }
+    // Thinning out towards the range's end: each instance goes at its own
+    // point of the fade (a number of its own, from where it stands), as
+    // the vertex shader's `fadeThin` would shrink it to nothing; here it
+    // is left out, its vertices never run.
+    float thin = jobs[job].eyeLift.w;
+    if (thin > 0.0 && range > 0.0) {
+        float end = range - RANGE_MARGIN;
+        float start = end * (1.0 - clamp(thin, 0.0, 1.0));
+        float left = 1.0 - smoothstep(start, end, d);
+        float own = fract(sin(dot(pivot.xz, vec2(12.9898, 78.233))) * 43758.5453);
+        if (own >= left) {
+            return false;
+        }
     }
     vec3 c = pivot + vec3(0.0, jobs[job].eyeLift.y, 0.0);
     float r = jobs[job].extent.w;
@@ -291,6 +309,9 @@ pub(super) struct Job {
     pub count: u32,
     /// The group it is drawn with (an index into `run`'s groups).
     pub group: usize,
+    /// The share of the range over which the instances thin out (the
+    /// `Thin` fade), 0 where they shrink or have no range.
+    pub thin: f32,
 }
 
 /// Jobs drawn together (see the module): the index count of each submesh
@@ -461,7 +482,7 @@ pub(super) fn run(
                     parent: job.parent.into(),
                     origin: [job.origin[0], job.origin[1], job.origin[2], if job.range > 0.0 { job.range + RANGE_MARGIN } else { 0.0 }],
                     extent: [job.extent[0], job.extent[1], job.extent[2], job.radius],
-                    eye_lift: [job.eye[0], job.lift, job.eye[1], 0.0],
+                    eye_lift: [job.eye[0], job.lift, job.eye[1], if job.range > 0.0 { job.thin } else { 0.0 }],
                     run: [job.start, job.count, threads, first_commands[group]],
                     more: [groups[group].submeshes.len() as u32, group_starts[group], 0, 0],
                 };
@@ -547,6 +568,20 @@ pub(super) mod tests {
                 gfx::read_buffer_later(&gpu.visible, 0, instances * WORDS * 4),
             )
         })
+    }
+
+    #[test]
+    fn the_shader_keeps_the_range_margin() {
+        assert!(SHADER.contains(&format!("const float RANGE_MARGIN = {RANGE_MARGIN:?};")));
+    }
+
+    #[test]
+    fn the_thinning_is_the_vertex_shaders() {
+        // The same number of its own and the same fade as `fadeThin` there.
+        let vertex = include_str!("scatter_instanced_vertex.glsl");
+        for line in ["fract(sin(dot(", "* 43758.5453)", "vec2(12.9898, 78.233)", "* (1.0 - clamp("] {
+            assert!(vertex.contains(line) && SHADER.contains(line), "{line}");
+        }
     }
 
     #[test]

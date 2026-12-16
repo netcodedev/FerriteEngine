@@ -166,6 +166,29 @@ clumps on the steppe).
   (optional, per output), so grass matches dry or lush ground.
 - Shadows: off by default for grass (cost), on for bushes and rocks.
 
+**What grass costs the GPU** (measured 2026-12-16, editor, High, the
+meadow of Black Start, RTX 4070 Ti): ~2.7 ms of 10.4, in the depth
+prepass and the shading pass alike. It is bound by its triangles, not its
+pixels: at a quarter of the pixels it still took 2.35 ms; the wind
+changes nothing. About 1.6 ms of it lies within 60 m (three layers of
+grass on top of each other there), 1.0 ms from 60 to 190 m.
+
+Two things cut it, with the picture as it was:
+- **Far tier of quads** (`far_cards` on a model asset, "Far tier" in the
+  asset inspector; `terrain/scatter/far_lod.rs`): a variant with a single
+  tier gets a second one at load, each alpha card of it a quad of four of
+  its own corners (the four spanning the most texture), so the clump of
+  31 triangles has 14 beyond `LOD_DIST_NEAR`. On for `grass.glb`:
+  −0.8 ms at the meadow, −0.4 at the village. The quads keep 80 % of the
+  cards' trimmed area, the rest mostly transparent margin; screenshots
+  differ in under 0.2 % of the pixels.
+- **Thinning out costs nothing** where scatter is culled on the GPU
+  (`cull`): what the `Thin` fade takes away is left out there, so its
+  vertices never run (in the vertex shader it only shrank to nothing).
+  `Shrink` keeps the full geometry to the range's end. The meadow's
+  layers thin out since 2026-12-16: −0.25 ms at the meadow, −0.3 at the
+  village.
+
 **Structure** (because graphs branch, decided 2026-11-21)
 
 - `Merge` — joins the points of several inputs.

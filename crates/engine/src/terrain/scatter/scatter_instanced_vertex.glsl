@@ -84,8 +84,9 @@ void main() {
         // edges).
         float left = start < detailFade.z ? 1.0 - smoothstep(start, detailFade.z, d) : (d < detailFade.z ? 1.0 : 0.0);
         if (fadeThin == 1) {
+            // Culled on the GPU, what thins away is left out there (`cull`).
             float own = fract(sin(dot(base, vec2(12.9898, 78.233))) * 43758.5453);
-            shrink = own < left ? 1.0 : 0.0;
+            shrink = scatterMerged == 1 || own < left ? 1.0 : 0.0;
         } else {
             shrink = left;
         }

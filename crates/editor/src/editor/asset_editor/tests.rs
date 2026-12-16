@@ -22,6 +22,7 @@ fn edit() -> AssetEdit {
                 clips: Vec::new(),
                 grip: None,
                 anchors: Vec::new(),
+                far_cards: false,
             }),
         },
         dir: PathBuf::from("assets/models/test"),

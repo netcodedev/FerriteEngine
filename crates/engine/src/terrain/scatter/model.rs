@@ -59,6 +59,8 @@ struct LoadOptions {
     variant: Option<String>,
     /// The asset's material slots (material assets), in the file's order.
     slots: Vec<assets::MaterialSettings>,
+    /// A coarser tier of quads for variants with one (`far_lod`).
+    far_cards: bool,
 }
 
 impl Default for LoadOptions {
@@ -67,6 +69,7 @@ impl Default for LoadOptions {
             scale: 1.0,
             variant: None,
             slots: Vec::new(),
+            far_cards: false,
         }
     }
 }
@@ -78,6 +81,7 @@ impl LoadOptions {
             scale: settings.scale,
             variant,
             slots: settings.materials.clone(),
+            far_cards: settings.far_cards,
         }
     }
 }
@@ -379,6 +383,11 @@ fn variants_of(
     let mut out = Vec::with_capacity(groups.len());
     for group in groups.iter_mut() {
         group.lods.sort_by_key(|(name, _)| outline::lod_priority(name));
+        if options.far_cards && group.lods.len() == 1 {
+            if let Some(coarser) = super::far_lod::far_tier(&group.lods[0].1) {
+                group.lods.push(("far cards".to_owned(), coarser));
+            }
+        }
 
         // Build GPU LODs.
         let mut gpu_lods: Vec<VariantLod> = Vec::with_capacity(group.lods.len());

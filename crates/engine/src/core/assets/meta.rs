@@ -75,6 +75,11 @@ pub struct ModelSettings {
     /// see `model::anchor`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anchors: Vec<Anchor>,
+    /// As scatter, a variant with one tier gets a coarser one for far off:
+    /// each alpha card a quad (see `terrain::scatter::far_lod`). For grass
+    /// and the like, made of cards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub far_cards: bool,
 }
 
 fn one() -> f32 {
@@ -90,6 +95,7 @@ impl Default for ModelSettings {
             clips: Vec::new(),
             grip: None,
             anchors: Vec::new(),
+            far_cards: false,
         }
     }
 }

@@ -6,27 +6,41 @@
 
 use std::cell::RefCell;
 
-/// The passes `Scene::render` is split into.
+/// The passes `Scene::render` is split into, in the order they run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pass {
     WeatherMaps,
+    /// The scene gathered for ray tracing (its acceleration structures)
+    /// and the ground maps reflections read.
+    RayTracedScene,
     SunShadows,
     LightShadows,
+    /// The camera's depth (and normals) drawn before shading.
     DepthPrepass,
+    /// The depth pyramid the grass is culled against.
+    GrassPyramid,
+    AmbientOcclusion,
+    RayTracedSun,
+    RayTracedLamps,
     Sky,
     Opaque,
     Transparent,
     Post,
 }
 
-pub const PASSES: usize = 8;
+pub const PASSES: usize = 13;
 
 impl Pass {
     pub const ALL: [Pass; PASSES] = [
         Pass::WeatherMaps,
+        Pass::RayTracedScene,
         Pass::SunShadows,
         Pass::LightShadows,
         Pass::DepthPrepass,
+        Pass::GrassPyramid,
+        Pass::AmbientOcclusion,
+        Pass::RayTracedSun,
+        Pass::RayTracedLamps,
         Pass::Sky,
         Pass::Opaque,
         Pass::Transparent,
@@ -36,9 +50,14 @@ impl Pass {
     pub fn label(self) -> &'static str {
         match self {
             Pass::WeatherMaps => "Weather maps",
+            Pass::RayTracedScene => "Ray traced scene",
             Pass::SunShadows => "Sun shadows",
             Pass::LightShadows => "Light shadows",
-            Pass::DepthPrepass => "Depth prepass + AO",
+            Pass::DepthPrepass => "Depth prepass",
+            Pass::GrassPyramid => "Grass depth pyramid",
+            Pass::AmbientOcclusion => "Ambient occlusion",
+            Pass::RayTracedSun => "Ray traced sun shadows",
+            Pass::RayTracedLamps => "Ray traced lamp shadows",
             Pass::Sky => "Sky + clouds",
             Pass::Opaque => "Opaque",
             Pass::Transparent => "Transparent + weather",

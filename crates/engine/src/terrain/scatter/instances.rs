@@ -1208,6 +1208,7 @@ impl ScatterInstances {
                         start: gpu.slice.start() + first + start,
                         count,
                         group,
+                        thin: if look.thin { look.fade.max(0.0) } else { 0.0 },
                     });
                 }
             }

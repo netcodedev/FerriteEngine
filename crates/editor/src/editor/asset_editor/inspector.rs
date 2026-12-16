@@ -61,6 +61,8 @@ fn material_name(material: Option<AssetId>) -> String {
 struct Bindings {
     name: DataSource<String>,
     scale: DataSource<f32>,
+    /// A coarser tier of quads for far off (`ModelSettings::far_cards`).
+    far_cards: DataSource<bool>,
     variant: DataSource<u32>,
     /// 0 is "automatic", then the LODs.
     lod: DataSource<u32>,
@@ -236,6 +238,7 @@ impl AssetInspector {
         let mut bindings = Bindings {
             name,
             scale: DataSource::new(1.0),
+            far_cards: DataSource::new(false),
             variant: DataSource::new(edit.variant as u32),
             lod: DataSource::new(edit.lod.map_or(0, |lod| lod as u32 + 1)),
             length: None,
@@ -331,6 +334,7 @@ impl AssetInspector {
 
         if let AssetKind::Model(model) = &edit.meta.kind {
             bindings.scale.write(model.scale);
+            bindings.far_cards.write(model.far_cards);
             let mut settings = Section::new(tr!("asset_editor.inspector.section_model"), Some(icons::BOX), width);
             settings.add_child(Box::new(FieldRow::new(
                 tr!("asset_editor.inspector.scale"),
@@ -339,6 +343,13 @@ impl AssetInspector {
                     Size::new(value_w.min(140.0), 24.0),
                 )],
             )));
+            // Only of use to scatter, for models without tiers of their own.
+            if model.clips.is_empty() {
+                settings.add_child(Box::new(FieldRow::new(
+                    tr!("asset_editor.inspector.far_cards"),
+                    vec![UI::checkbox(bindings.far_cards.clone()), muted(tr!("asset_editor.inspector.far_cards_hint").to_string())],
+                )));
+            }
             self.body.add_child(Box::new(settings));
 
             // How it is held, for models that are no characters.
@@ -556,6 +567,12 @@ impl AssetInspector {
             // A half-typed number must not shrink the model to nothing.
             if scale > 0.0 && (scale - model.scale).abs() > 1e-6 {
                 model.scale = scale;
+                dirty = true;
+                reload = true;
+            }
+            let far_cards = bindings.far_cards.read();
+            if far_cards != model.far_cards {
+                model.far_cards = far_cards;
                 dirty = true;
                 reload = true;
             }

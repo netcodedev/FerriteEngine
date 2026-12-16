@@ -329,6 +329,7 @@ pub(super) mod tests {
             start: slice.start(),
             count: instances.len() as u32,
             group: 0,
+            thin: 0.0,
         };
         SHADING.with(|s| s.set(true));
         let planes = crate::core::view_frustum::ViewFrustum::planes(&view_projection);

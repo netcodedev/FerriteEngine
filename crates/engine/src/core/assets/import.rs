@@ -321,6 +321,7 @@ impl AssetDatabase {
                 clips,
                 grip: None,
                 anchors: Vec::new(),
+                far_cards: false,
             }),
         };
         let id = self.register(meta, &target_dir)?;

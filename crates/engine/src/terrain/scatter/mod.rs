@@ -33,6 +33,7 @@ mod layer;
 mod model;
 pub mod packed;
 mod cull;
+mod far_lod;
 pub mod generate;
 pub mod hiz;
 mod pool;

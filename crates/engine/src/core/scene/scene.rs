@@ -701,8 +701,7 @@ impl Scene {
         self.render_weather_maps(window);
         self.upload_lights();
 
-        // Shadow Pass
-        profiler::mark(Pass::SunShadows);
+        profiler::mark(Pass::RayTracedScene);
         let ray_traced = self.wants_ray_traced_shadows();
         let ray_traced_lamps = self.wants_ray_traced_lamps() && self.light_count.get() > 0;
         let ray_traced_ao = self.wants_ray_traced_ao();
@@ -717,6 +716,8 @@ impl Scene {
         if ray_traced_reflections {
             self.render_ground_maps(window);
         }
+        // Shadow Pass
+        profiler::mark(Pass::SunShadows);
         if let (Some(shadow_fbo), false) = (&self.shadow_fbo, ray_traced) {
             if let Some(skylight) = self.get_component::<SkyLight>() {
                 // Unbound while drawn into, to prevent a feedback loop.
@@ -854,9 +855,11 @@ impl Scene {
                     ssao.take_depth(target, width, height);
                     // For culling the grass hidden behind it in the
                     // shading pass (pictures nothing differently).
+                    profiler::mark(Pass::GrassPyramid);
                     if let Some(depth) = ssao.depth_texture() {
                         crate::terrain::scatter::hiz::build(depth, width as u32, height as u32, &view_projection);
                     }
+                    profiler::mark(Pass::AmbientOcclusion);
                     match (ambient_occlusion, ray_traced_ao, ssao.depth_texture()) {
                         (Some(settings), true, Some(depth)) => {
                             if let Some(ray_traced) = self.ray_traced.borrow_mut().as_mut() {
@@ -882,6 +885,7 @@ impl Scene {
                         }
                         _ => {}
                     }
+                    profiler::mark(Pass::RayTracedSun);
                     if let (true, Some(depth), Some(lighting)) =
                         (ray_traced, ssao.depth_texture(), self.frame_lighting.get())
                     {
@@ -903,6 +907,7 @@ impl Scene {
                             self.ray_traced_shadows_origin.set(Some([0, 0]));
                         }
                     }
+                    profiler::mark(Pass::RayTracedLamps);
                     if let (true, Some(depth)) = (ray_traced_lamps, ssao.depth_texture()) {
                         if let Some(ray_traced) = self.ray_traced.borrow_mut().as_mut() {
                             ray_traced.trace_lamps(
