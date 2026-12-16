@@ -11,7 +11,6 @@
 //! exactly what is drawn.
 
 use std::cell::RefCell;
-use std::hash::{Hash, Hasher};
 
 use cgmath::Matrix4;
 
@@ -157,6 +156,12 @@ struct State {
     jobs: Vec<Job>,
     /// The key of the records in `Gpu::records` now.
     written: Option<u64>,
+    /// What the records in `Gpu::records` were made from, word for word
+    /// (`words_of`), and this frame's: compared, not hashed.
+    written_words: Vec<u32>,
+    words: Vec<u32>,
+    /// The last key given out; a new one for every change.
+    last_key: u64,
 }
 
 thread_local! {
@@ -226,9 +231,20 @@ pub(super) fn write(build: impl FnOnce(Option<&gfx::TlasGpuInstances>)) {
             build(None);
             return;
         }
-        let key = key_of(&jobs);
+        let mut words = std::mem::take(&mut state.words);
+        words_of(&jobs, &mut words);
+        let same = state.written.is_some() && words == state.written_words;
+        let key = if same {
+            state.written.expect("checked above")
+        } else {
+            state.last_key += 1;
+            state.last_key
+        };
+        // This frame's words become the written ones (once written below).
+        std::mem::swap(&mut state.written_words, &mut words);
+        state.words = words;
         let records_now: u32 = jobs.iter().map(|job| job.run.count).sum();
-        if state.written == Some(key) {
+        if same {
             // The same records as last frame, still there.
             let Some(Some(gpu)) = state.gpu.as_ref() else { unreachable!() };
             build(Some(&gfx::TlasGpuInstances { buffer: &gpu.records, count: records_now, key }));
@@ -292,22 +308,32 @@ pub(super) fn write(build: impl FnOnce(Option<&gfx::TlasGpuInstances>)) {
     })
 }
 
-/// Stands for everything the records are made from: the same key, the same
-/// records.
-fn key_of(jobs: &[Job]) -> u64 {
-    // Fx, not SipHash: thousands of numbers every frame.
-    let mut hasher = crate::core::gfx::fx::FxHasher::default();
+/// Everything the records are made from, as words: the same words, the
+/// same records. A plain copy and compare costs a fraction of hashing the
+/// thousands of numbers every frame.
+fn words_of(jobs: &[Job], words: &mut Vec<u32>) {
+    words.clear();
     // Anything written into the pool since may have taken a run given back.
-    crate::terrain::scatter::pool_writes().hash(&mut hasher);
+    let writes = crate::terrain::scatter::pool_writes();
+    words.extend([writes as u32, (writes >> 32) as u32]);
+    words.reserve(jobs.len() * 30);
     for job in jobs {
         let run = &job.run;
-        (run.page, run.start, run.count, job.blas, job.address, job.custom_mask).hash(&mut hasher);
+        let blas = job.blas;
+        words.extend([
+            run.page as u32,
+            (run.page >> 32) as u32,
+            run.start,
+            run.count,
+            blas as u32,
+            (blas >> 32) as u32,
+            job.address as u32,
+            (job.address >> 32) as u32,
+            job.custom_mask,
+        ]);
         let parent: [[f32; 4]; 4] = run.parent.into();
-        for v in parent.iter().flatten().chain(&run.origin).chain(&run.extent) {
-            v.to_bits().hash(&mut hasher);
-        }
+        words.extend(parent.iter().flatten().chain(&run.origin).chain(&run.extent).map(|v| v.to_bits()));
     }
-    hasher.finish()
 }
 
 fn as_bytes<T: Copy>(values: &[T]) -> &[u8] {

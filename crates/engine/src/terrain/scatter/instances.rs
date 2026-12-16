@@ -195,6 +195,26 @@ pub(super) fn group_into_cells(
 /// and its indirect draws.
 type CulledRun = (usize, usize, cull::Culled);
 
+/// The lists `draw_lit` fills for each block it draws.
+#[derive(Default)]
+struct DrawScratch {
+    /// (variant, tier, first instance, instances) of the CPU's runs.
+    runs: Vec<(usize, usize, u32, u32)>,
+    variant_runs: Vec<(usize, u32, u32)>,
+    items: Vec<(usize, usize, usize, usize)>,
+}
+
+thread_local! {
+    static DRAW_SCRATCH: RefCell<DrawScratch> = RefCell::new(DrawScratch::default());
+}
+
+/// The items of `sorted` (sorted by `key`) whose key is `wanted`.
+fn runs_of<T, K: Ord>(sorted: &[T], key: impl Fn(&T) -> K, wanted: K) -> &[T] {
+    let from = sorted.partition_point(|item| key(item) < wanted);
+    let to = from + sorted[from..].partition_point(|item| key(item) == wanted);
+    &sorted[from..to]
+}
+
 struct ScatterGpu {
     /// Every variant's instances, one after the other, in the pool.
     slice: Slice,
@@ -863,11 +883,13 @@ impl ScatterInstances {
         // variants of a pack share their materials (bark, leaves), so each
         // is set up once rather than once per variant.
         // (variant, tier, first instance, instances) of the CPU's runs.
-        let mut runs: Vec<(usize, usize, u32, u32)> = Vec::new();
-        let mut variant_runs: Vec<(usize, u32, u32)> = Vec::new();
+        // Lists kept from call to call: this runs for every block in every
+        // pass, thousands of times a frame.
+        let DrawScratch { mut runs, mut variant_runs, mut items } = DRAW_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        runs.clear();
         // (material key, variant, tier, submesh); key 0: no material of
         // its own (the fallback, set up every time).
-        let mut items: Vec<(usize, usize, usize, usize)> = Vec::new();
+        items.clear();
         for (variant_idx, variant_gpu_opt) in gpu.variants.iter().enumerate() {
             let Some((_, instance_count)) = *variant_gpu_opt else { continue };
             let kind = &r.variants[variant_idx];
@@ -879,7 +901,7 @@ impl ScatterInstances {
             }
             for lod_idx in 0..tiers {
                 let drawn = match culled {
-                    Some(culled) => culled.iter().any(|run| run.0 == variant_idx && run.1 == lod_idx),
+                    Some(culled) => !runs_of(culled, |run| (run.0, run.1), (variant_idx, lod_idx)).is_empty(),
                     None => variant_runs.iter().any(|run| run.0 == lod_idx),
                 };
                 if !drawn {
@@ -893,6 +915,9 @@ impl ScatterInstances {
         }
         // Stable: within a material, the variants keep their order.
         items.sort_by_key(|item| item.0);
+        // By variant and tier (stable: a tier's runs keep their order), so
+        // each submesh finds its runs by a binary search.
+        runs.sort_by_key(|run| (run.0, run.1));
         let mut bound: Option<usize> = None;
         for &(key, variant_idx, lod_idx, submesh) in &items {
             let Some((first, _)) = gpu.variants[variant_idx] else { continue };
@@ -922,17 +947,18 @@ impl ScatterInstances {
             sub.bind();
             if let Some(culled) = culled {
                 let submesh = submesh as u32;
-                for &(_, _, job) in culled.iter().filter(|run| run.0 == variant_idx && run.1 == lod_idx) {
+                for &(_, _, job) in runs_of(culled, |run| (run.0, run.1), (variant_idx, lod_idx)) {
                     cull::draw(current_pass(), job, submesh, 1);
                 }
                 continue;
             }
             gpu.slice.bind(1);
             let base = gpu.slice.start() + first;
-            for &(_, _, start, count) in runs.iter().filter(|run| run.0 == variant_idx && run.1 == lod_idx) {
+            for &(_, _, start, count) in runs_of(&runs, |run| (run.0, run.1), (variant_idx, lod_idx)) {
                 gfx::draw_indexed_instanced(0, sub.index_count, 0, base + start, count);
             }
         }
+        DRAW_SCRATCH.with(|s| *s.borrow_mut() = DrawScratch { runs, variant_runs, items });
     }
     /// For a detail output: the camera seen from these instances' frame
     /// of reference and how far they are drawn, while the parent transform
@@ -1085,7 +1111,9 @@ impl ScatterInstances {
         for (&(owner, variant, tier), &job) in owners.iter().zip(&culled) {
             by_block[owner].push((variant, tier, job));
         }
-        for ((block, _), mine) in blocks.iter().zip(by_block) {
+        for ((block, _), mut mine) in blocks.iter().zip(by_block) {
+            // By variant and tier, as `draw_lit` looks them up.
+            mine.sort_by_key(|run| (run.0, run.1));
             if matches!(block.spec.range, ScatterRange::Detail { .. }) {
                 *block.culled.borrow_mut() = Some((pass, mine));
             }

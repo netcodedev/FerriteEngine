@@ -212,24 +212,20 @@ impl ViewFrustum {
     /// `view_projection` (which may include a model transform; not frozen,
     /// see `is_model_box_visible`).
     pub fn is_box_visible(view_projection: &Matrix4<f32>, min: Point3<f32>, max: Point3<f32>) -> bool {
-        let corners: [Vector4<f32>; 8] = std::array::from_fn(|i| {
-            let x = if i & 1 == 0 { min.x } else { max.x };
-            let y = if i & 2 == 0 { min.y } else { max.y };
-            let z = if i & 4 == 0 { min.z } else { max.z };
-            view_projection * Vector4::new(x, y, z, 1.0)
-        });
-        // The six clip planes: -w <= x, y, z <= w.
-        let outside: [fn(&Vector4<f32>) -> bool; 6] = [
-            |p| p.x < -p.w,
-            |p| p.x > p.w,
-            |p| p.y < -p.w,
-            |p| p.y > p.w,
-            |p| p.z < -p.w,
-            |p| p.z > p.w,
-        ];
-        !outside
-            .iter()
-            .any(|is_outside| corners.iter().all(is_outside))
+        // The six clip planes -w <= x, y, z <= w as rows of the matrix: a
+        // point is outside one where `dot(plane, (p, 1)) < 0`. All corners
+        // are outside it when the corner furthest along the plane's normal
+        // is: one corner per plane instead of eight transformed corners.
+        let m = view_projection;
+        let row = |i: usize| Vector4::new(m.x[i], m.y[i], m.z[i], m.w[i]);
+        let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
+        let planes = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3 + r2, r3 - r2];
+        !planes.iter().any(|plane| {
+            let x = if plane.x >= 0.0 { max.x } else { min.x };
+            let y = if plane.y >= 0.0 { max.y } else { min.y };
+            let z = if plane.z >= 0.0 { max.z } else { min.z };
+            plane.x * x + plane.y * y + plane.z * z + plane.w < 0.0
+        })
     }
 }
 
@@ -285,5 +281,49 @@ mod tests {
     fn a_chunk_off_to_the_side_is_culled() {
         let vp = view_projection(Point3::new(16.0, 16.0, 200.0), Point3::new(16.0, 400.0, 200.0));
         assert!(!ViewFrustum::is_bounds_in_frustum_matrix(&vp, chunk()));
+    }
+
+    /// The box test as it was: all eight corners into clip space, rejected
+    /// when all lie outside one side.
+    fn box_visible_by_corners(vp: &Matrix4<f32>, min: Point3<f32>, max: Point3<f32>) -> bool {
+        let corners: [Vector4<f32>; 8] = std::array::from_fn(|i| {
+            let x = if i & 1 == 0 { min.x } else { max.x };
+            let y = if i & 2 == 0 { min.y } else { max.y };
+            let z = if i & 4 == 0 { min.z } else { max.z };
+            vp * Vector4::new(x, y, z, 1.0)
+        });
+        let outside: [fn(&Vector4<f32>) -> bool; 6] =
+            [|p| p.x < -p.w, |p| p.x > p.w, |p| p.y < -p.w, |p| p.y > p.w, |p| p.z < -p.w, |p| p.z > p.w];
+        !outside.iter().any(|is_outside| corners.iter().all(is_outside))
+    }
+
+    #[test]
+    fn the_plane_test_agrees_with_the_corner_test() {
+        // A small deterministic generator: no extra dependency.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |range: f32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * range
+        };
+        let mut disagreements = 0;
+        let mut visible = 0;
+        for _ in 0..20_000 {
+            let eye = Point3::new(next(300.0), next(300.0), next(300.0));
+            let target = eye + Vector3::new(next(1.0), next(1.0), next(1.0) + 0.01);
+            let vp = view_projection(eye, target);
+            let min = Point3::new(next(400.0), next(400.0), next(400.0));
+            let size = Vector3::new(next(40.0).abs(), next(40.0).abs(), next(40.0).abs());
+            let max = min + size;
+            let new = ViewFrustum::is_box_visible(&vp, min, max);
+            visible += new as u32;
+            if new != box_visible_by_corners(&vp, min, max) {
+                disagreements += 1;
+            }
+        }
+        // Rounding may tip a box exactly on a plane; nothing more.
+        assert!(disagreements <= 2, "{disagreements} boxes judged differently");
+        assert!(visible > 100 && visible < 19_900, "a test that says something: {visible} visible");
     }
 }
