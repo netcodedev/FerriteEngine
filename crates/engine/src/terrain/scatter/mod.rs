@@ -87,6 +87,19 @@ fn instance_layout() -> gfx::VertexLayout {
     gfx::VertexLayout::packed(3, gfx::StepMode::Instance, &[gfx::VertexFormat::U32x4, gfx::VertexFormat::U32x2])
 }
 
+/// An instance culled on the GPU and drawn with others of its group
+/// (`cull`): the rows of its transform at 5, 6 and 8, the packed tail at 4
+/// (`cull::WORDS` words apart).
+fn merged_instance_layout() -> gfx::VertexLayout {
+    use gfx::VertexFormat::*;
+    let attribute = |location, format, offset| gfx::VertexAttribute { location, format, offset };
+    gfx::VertexLayout::new(
+        (cull::WORDS * 4) as u32,
+        gfx::StepMode::Instance,
+        &[attribute(5, F32x4, 0), attribute(6, F32x4, 16), attribute(8, F32x4, 32), attribute(4, U32x2, 48)],
+    )
+}
+
 /// The scatter layers of one terrain.
 pub struct Scatter {
     layers: Vec<ScatterLayer>,

@@ -71,9 +71,10 @@ pub struct ScatterInstances {
     /// what the GPU culls each instance by (`cull`).
     sphere: (f32, f32),
     gpu: RefCell<Option<ScatterGpu>>,
-    /// What the GPU culled for the pass (`cull_on_gpu`): the pass and, per
-    /// run of cells, its variant, tier and indirect draws.
-    culled: RefCell<Option<(u64, Vec<CulledRun>)>>,
+    /// The pass whose culling on the GPU took these instances
+    /// (`cull_on_gpu`): drawn with the others of their group then
+    /// (`draw_merged`), not on their own.
+    merged: std::cell::Cell<Option<u64>>,
 }
 
 /// What the lighting uniforms of a scatter program were last set for:
@@ -191,10 +192,6 @@ pub(super) fn group_into_cells(
     cells
 }
 
-/// A run of cells the GPU culled (`cull_on_gpu`): its variant, its tier
-/// and its indirect draws.
-type CulledRun = (usize, usize, cull::Culled);
-
 /// The lists `draw_lit` fills for each block it draws.
 #[derive(Default)]
 struct DrawScratch {
@@ -206,6 +203,154 @@ struct DrawScratch {
 
 thread_local! {
     static DRAW_SCRATCH: RefCell<DrawScratch> = RefCell::new(DrawScratch::default());
+}
+
+/// What sets a scatter program up beyond the model and its material:
+/// the layer's wind, normals, detail range and fade. Blocks alike in it
+/// (and in model, variant and tier) are drawn together (`cull_on_gpu`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Look {
+    range: f32,
+    fade: f32,
+    thin: bool,
+    wind: f32,
+    normals_up: f32,
+}
+
+impl Look {
+    fn of(spec: &ScatterSpec) -> Self {
+        Look {
+            range: match spec.range {
+                ScatterRange::Detail { distance } => distance,
+                ScatterRange::Landscape => 0.0,
+            },
+            fade: spec.fade,
+            thin: matches!(spec.fade_mode, super::graph::FadeMode::Thin),
+            wind: spec.wind,
+            normals_up: spec.normals_up,
+        }
+    }
+}
+
+/// A group's key: the model (by address), its look (by bits), the variant
+/// and the tier.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GroupKey {
+    model: usize,
+    look: [u32; 5],
+    variant: usize,
+    tier: usize,
+    /// In the depth prepass the block itself (see `cull_on_gpu`), else 0.
+    block: usize,
+}
+
+impl GroupKey {
+    fn of(spec: &ScatterSpec, look: &Look, variant: usize, tier: usize) -> Self {
+        GroupKey {
+            model: std::rc::Rc::as_ptr(&spec.model) as usize,
+            look: [look.range.to_bits(), look.fade.to_bits(), look.thin as u32, look.wind.to_bits(), look.normals_up.to_bits()],
+            variant,
+            tier,
+            block: 0,
+        }
+    }
+}
+
+/// Jobs of one group, culled together and drawn as one per submesh.
+struct MergedGroup {
+    model: std::rc::Rc<ScatterModel>,
+    look: Look,
+    variant: usize,
+    tier: usize,
+    /// Its first command in the pass's cull (`cull::run`).
+    first_command: u32,
+}
+
+/// The groups of the pass culled last (`cull_on_gpu`), until drawn.
+#[derive(Default)]
+struct Merged {
+    pass: u64,
+    groups: Vec<MergedGroup>,
+}
+
+thread_local! {
+    static MERGED: RefCell<Merged> = RefCell::new(Merged::default());
+}
+
+/// How scatter instances draw with `instances` as their instance layout:
+/// depth `LEQUAL` (the scene's depth may already be drawn).
+fn instanced_desc(instances: gfx::VertexLayout) -> gfx::PipelineDesc {
+    gfx::PipelineDesc {
+        vertex_layouts: crate::core::gfx::Layouts::of(&[vertex_layout(), instances]),
+        depth: gfx::DepthState::LEQUAL,
+        ..Default::default()
+    }
+}
+
+/// After the depth prepass (it draws these instances with the same
+/// vertices, see `depth_pass`), a cut-out material is shaded where the
+/// prepass left its depth and nowhere else: `EQUAL`, no depth written, a
+/// program without `discard` (`InstancedPrepassed`). The same pixels as
+/// `LEQUAL` with the cut-out, but each shaded once.
+fn equal_of(desc: &gfx::PipelineDesc) -> gfx::PipelineDesc {
+    gfx::PipelineDesc { depth: gfx::DepthState { test: true, write: false, func: gfx::CompareFunc::Equal }, ..desc.clone() }
+}
+
+/// Sets a scatter program up for drawing (its uniforms, the light), unless
+/// it is the one set up last (the materials of a model mostly share one).
+struct ProgramSetup<'a> {
+    view_projection: &'a Matrix4<f32>,
+    /// The block's parent transform and frame (unused when `merged`: each
+    /// instance's job brings its own).
+    parent: Matrix4<f32>,
+    frame: Frame,
+    look: Look,
+    eye: Point3<f32>,
+    depth_only: bool,
+    /// Lit once per pass (`lighting_needed`), not every time.
+    in_pass: bool,
+    lighting: &'a Lighting,
+    merged: bool,
+    current: Option<u32>,
+}
+
+impl ProgramSetup<'_> {
+    fn use_program(&mut self, shader: &Shader, desc: &gfx::PipelineDesc) {
+        if self.current == Some(shader.id()) {
+            return;
+        }
+        self.current = Some(shader.id());
+        let (eye, look) = (self.eye, self.look);
+        gfx::set_pipeline(shader.pipeline(desc));
+        crate::core::renderer::camera_relative::apply(shader, self.view_projection);
+        shader.set_uniform_1i("scatterMerged", self.merged as i32);
+        if !self.merged {
+            shader.set_uniform_mat4("parentTransform", &self.parent);
+            let Frame { origin: o, extent: e } = self.frame;
+            shader.set_uniform_3f("instanceOrigin", o[0], o[1], o[2]);
+            shader.set_uniform_3f("instanceExtent", e[0], e[1], e[2]);
+        }
+        // Detail instances shrink away towards the edge of their range.
+        shader.set_uniform_4f("detailFade", eye.x, eye.z, look.range, look.fade);
+        shader.set_uniform_1i("fadeThin", look.thin as i32);
+        wind::apply(shader, look.wind);
+        if self.depth_only {
+            shader.set_uniform_3f("cameraPosition", eye.x, eye.y, eye.z);
+        } else {
+            shader.set_uniform_1f("normalsUp", look.normals_up);
+            let lit_for = self.in_pass.then(|| LitFor {
+                program: shader.id(),
+                pass: current_pass(),
+                view_projection: *AsRef::<[f32; 16]>::as_ref(self.view_projection),
+                to_view: crate::core::renderer::hdr::draws_to_view(),
+                linear: crate::core::renderer::hdr::writes_linear(),
+                ssao_depth: crate::core::renderer::ssao::in_depth_pass(),
+            });
+            if lighting_needed(lit_for) {
+                self.lighting.apply(shader);
+            }
+        }
+    }
 }
 
 /// The items of `sorted` (sorted by `key`) whose key is `wanted`.
@@ -251,7 +396,7 @@ impl ScatterInstances {
                 cell: None,
                 sphere: (0.0, 0.0),
                 gpu: RefCell::new(None),
-                culled: RefCell::new(None),
+                merged: std::cell::Cell::new(None),
             };
         }
         let variant_count = spec.model.variants.len();
@@ -320,7 +465,7 @@ impl ScatterInstances {
             cell: None,
             sphere,
             gpu: RefCell::new(None),
-            culled: RefCell::new(None),
+            merged: std::cell::Cell::new(None),
         }
     }
 
@@ -374,7 +519,7 @@ impl ScatterInstances {
             cell: None,
             sphere: (0.0, 0.0),
             gpu: RefCell::new(None),
-            culled: RefCell::new(None),
+            merged: std::cell::Cell::new(None),
         }
     }
 
@@ -621,6 +766,11 @@ impl Component for ScatterInstances {
         if crate::core::renderer::weather::exposure::in_ground_pass() {
             return;
         }
+        // Culled on the GPU for this pass and drawn with the others of
+        // their group (or found out of view there): nothing left to do.
+        if self.merged.get() == Some(current_pass()) {
+            return;
+        }
         if !ViewFrustum::is_bounds_in_frustum_matrix(view_projection, self.bounds) {
             let cells: usize = self.cells_by_variant.iter().map(Vec::len).sum();
             ViewFrustum::count_many(Culled::ScatterCell, cells as u32, 0);
@@ -810,79 +960,29 @@ impl ScatterInstances {
         let pipeline = if depth_only { Pipeline::InstancedDepth } else { Pipeline::Instanced };
         let shadow_pass = !crate::core::renderer::hdr::draws_to_view()
             && !crate::core::renderer::ssao::in_depth_pass();
-        // LEQUAL: the scene's depth may already be drawn.
-        let desc = gfx::PipelineDesc {
-            vertex_layouts: crate::core::gfx::Layouts::of(&[vertex_layout(), instance_layout()]),
-            depth: gfx::DepthState::LEQUAL,
-            ..Default::default()
-        };
-        // After the depth prepass (it draws these instances with the same
-        // vertices, see `depth_pass`), a cut-out material is shaded where
-        // the prepass left its depth and nowhere else: `EQUAL`, no depth
-        // written, a program without `discard` (`InstancedPrepassed`). The
-        // same pixels as `LEQUAL` with the cut-out, but each shaded once.
+        let desc = instanced_desc(instance_layout());
         let prepassed = in_pass && !depth_only && gfx::pass_overrides().depth_less_equal;
-        let equal_desc = gfx::PipelineDesc {
-            depth: gfx::DepthState { test: true, write: false, func: gfx::CompareFunc::Equal },
-            ..desc.clone()
-        };
-        // Detail instances shrink away towards the edge of their range.
-        let range = match self.spec.range {
-            ScatterRange::Detail { distance } => distance,
-            ScatterRange::Landscape => 0.0,
-        };
+        let equal_desc = equal_of(&desc);
         let eye = lighting.camera_position;
-        // Set up the program a submesh's material needs, unless it is the
-        // one set up last (the materials of a model mostly share one).
-        let mut current: Option<u32> = None;
-        let mut use_program = |shader: &Shader, desc: &gfx::PipelineDesc| {
-            if current == Some(shader.id()) {
-                return;
-            }
-            current = Some(shader.id());
-            gfx::set_pipeline(shader.pipeline(desc));
-            crate::core::renderer::camera_relative::apply(shader, view_projection);
-            shader.set_uniform_mat4("parentTransform", parent_transform);
-            let Frame { origin: o, extent: e } = self.frame;
-            shader.set_uniform_3f("instanceOrigin", o[0], o[1], o[2]);
-            shader.set_uniform_3f("instanceExtent", e[0], e[1], e[2]);
-            shader.set_uniform_4f("detailFade", eye.x, eye.z, range, self.spec.fade);
-            shader.set_uniform_1i(
-                "fadeThin",
-                matches!(self.spec.fade_mode, super::graph::FadeMode::Thin) as i32,
-            );
-            wind::apply(shader, self.spec.wind);
-            if depth_only {
-                shader.set_uniform_3f("cameraPosition", eye.x, eye.y, eye.z);
-            } else {
-                shader.set_uniform_1f("normalsUp", self.spec.normals_up);
-                let lit_for = in_pass.then(|| LitFor {
-                    program: shader.id(),
-                    pass: current_pass(),
-                    view_projection: *AsRef::<[f32; 16]>::as_ref(view_projection),
-                    to_view: crate::core::renderer::hdr::draws_to_view(),
-                    linear: crate::core::renderer::hdr::writes_linear(),
-                    ssao_depth: crate::core::renderer::ssao::in_depth_pass(),
-                });
-                if lighting_needed(lit_for) {
-                    lighting.apply(shader);
-                }
-            }
+        let mut setup = ProgramSetup {
+            view_projection,
+            parent: *parent_transform,
+            frame: self.frame,
+            look: Look::of(&self.spec),
+            eye,
+            depth_only,
+            in_pass,
+            lighting,
+            merged: false,
+            current: None,
         };
 
         let planes = matches!(lod, LodChoice::PerCell { .. })
             .then(|| ViewFrustum::planes(view_projection));
         let reach = self.detail_reach(parent_transform, eye);
-        // What the GPU culled for this pass, if it did (`cull_on_gpu`).
-        let culled_borrow = self.culled.borrow();
-        let culled = match (&*culled_borrow, lod) {
-            (Some((pass, runs)), LodChoice::PerCell { .. }) if in_pass && *pass == current_pass() => Some(runs),
-            _ => None,
-        };
         // What is drawn, gathered first and then drawn by material: the
         // variants of a pack share their materials (bark, leaves), so each
         // is set up once rather than once per variant.
-        // (variant, tier, first instance, instances) of the CPU's runs.
         // Lists kept from call to call: this runs for every block in every
         // pass, thousands of times a frame.
         let DrawScratch { mut runs, mut variant_runs, mut items } = DRAW_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
@@ -894,17 +994,11 @@ impl ScatterInstances {
             let Some((_, instance_count)) = *variant_gpu_opt else { continue };
             let kind = &r.variants[variant_idx];
             let tiers = kind.lods.len();
-            if culled.is_none() {
-                variant_runs.clear();
-                self.cell_runs(variant_idx, tiers, instance_count, lod, planes.as_ref(), reach, &mut variant_runs);
-                runs.extend(variant_runs.iter().map(|&(tier, start, count)| (variant_idx, tier, start, count)));
-            }
+            variant_runs.clear();
+            self.cell_runs(variant_idx, tiers, instance_count, lod, planes.as_ref(), reach, &mut variant_runs);
+            runs.extend(variant_runs.iter().map(|&(tier, start, count)| (variant_idx, tier, start, count)));
             for lod_idx in 0..tiers {
-                let drawn = match culled {
-                    Some(culled) => !runs_of(culled, |run| (run.0, run.1), (variant_idx, lod_idx)).is_empty(),
-                    None => variant_runs.iter().any(|run| run.0 == lod_idx),
-                };
-                if !drawn {
+                if !variant_runs.iter().any(|run| run.0 == lod_idx) {
                     continue;
                 }
                 for (submesh, sub) in kind.lods[lod_idx].submeshes.iter().enumerate() {
@@ -940,18 +1034,11 @@ impl ScatterInstances {
                 } else {
                     (material.program(pipeline), &desc)
                 };
-                use_program(&shader, desc);
+                setup.use_program(&shader, desc);
                 material.bind(&shader);
                 bound = Some(key);
             }
             sub.bind();
-            if let Some(culled) = culled {
-                let submesh = submesh as u32;
-                for &(_, _, job) in runs_of(culled, |run| (run.0, run.1), (variant_idx, lod_idx)) {
-                    cull::draw(current_pass(), job, submesh, 1);
-                }
-                continue;
-            }
             gpu.slice.bind(1);
             let base = gpu.slice.start() + first;
             for &(_, _, start, count) in runs_of(&runs, |run| (run.0, run.1), (variant_idx, lod_idx)) {
@@ -960,6 +1047,7 @@ impl ScatterInstances {
         }
         DRAW_SCRATCH.with(|s| *s.borrow_mut() = DrawScratch { runs, variant_runs, items });
     }
+
     /// For a detail output: the camera seen from these instances' frame
     /// of reference and how far they are drawn, while the parent transform
     /// only moves them (then whole cells beyond the range are left out).
@@ -1034,90 +1122,200 @@ impl ScatterInstances {
         }
     }
 
-    /// Cull the detail instances of `blocks` (each with its parent
-    /// transform) on the GPU for the pass just begun (`new_pass`), seen
-    /// with `view_projection` from `eye` (`in_view`: the camera's view,
-    /// not a shadow map's). Their draws in this pass then draw only what
-    /// it kept (see `cull`). Nothing where the GPU cannot.
+    /// Cull the instances of `blocks` (each with its parent transform) on
+    /// the GPU for the pass just begun (`new_pass`), seen with
+    /// `view_projection` from `eye` (`in_view`: the camera's view, not a
+    /// shadow map's), into groups drawn together by `draw_merged`. The
+    /// blocks then draw nothing of their own in this pass. Nothing where
+    /// the GPU cannot (they draw as before).
     pub fn cull_on_gpu(
         blocks: &[(&ScatterInstances, Matrix4<f32>)],
         view_projection: &Matrix4<f32>,
         eye: Point3<f32>,
         in_view: bool,
     ) {
+        MERGED.with(|m| m.borrow_mut().groups.clear());
         if blocks.is_empty() || !cull::available() {
             return;
         }
         let planes = ViewFrustum::planes(view_projection);
         let lod = LodChoice::PerCell { eye, shadow: !in_view };
         let mut jobs: Vec<cull::Job> = Vec::new();
-        // Per job: its block, variant and tier.
-        let mut owners: Vec<(usize, usize, usize)> = Vec::new();
+        let mut groups: Vec<cull::Group> = Vec::new();
+        let mut merged: Vec<MergedGroup> = Vec::new();
+        let mut by_key: std::collections::HashMap<GroupKey, usize, std::hash::BuildHasherDefault<gfx::fx::FxHasher>> =
+            Default::default();
+        // The blocks this pass's cull takes (and their own draws leave out).
+        let mut taken: Vec<&ScatterInstances> = Vec::with_capacity(blocks.len());
         let mut runs = Vec::new();
-        for (index, (block, parent)) in blocks.iter().enumerate() {
-            let ScatterRange::Detail { distance } = block.spec.range else {
-                continue;
-            };
+        // The depth prepass (cut-outs writing depth) runs faster on the GPU
+        // with a group per block than with the blocks' groups merged
+        // (measured 2026-12-16 on an RTX 4070 Ti: 0.85 against 1.3 ms at
+        // the village, the same instances; not the order of the instances
+        // nor their size). The other passes merge them.
+        let per_block = crate::core::renderer::ssao::in_depth_pass();
+        for (block, parent) in blocks {
             if block.is_empty() || (!in_view && !block.spec.shadows) {
                 continue;
             }
+            taken.push(block);
             if !ViewFrustum::is_bounds_in_frustum_matrix(view_projection, block.bounds) {
                 let cells: usize = block.cells_by_variant.iter().map(Vec::len).sum();
                 ViewFrustum::count_many(Culled::ScatterCell, cells as u32, 0);
                 continue;
             }
+            let range = match block.spec.range {
+                ScatterRange::Detail { distance } => distance.max(0.0),
+                ScatterRange::Landscape => 0.0,
+            };
             block.ensure_gpu();
             let gpu_borrow = block.gpu.borrow();
             let Some(gpu) = gpu_borrow.as_ref() else {
                 continue;
             };
             let reach = block.detail_reach(parent, eye);
+            let look = Look::of(&block.spec);
             for (variant, slot) in gpu.variants.iter().enumerate() {
                 let Some((first, count)) = *slot else { continue };
                 let kind = &block.spec.model.variants[variant];
                 runs.clear();
                 block.cell_runs(variant, kind.lods.len(), count, lod, Some(&planes), reach, &mut runs);
                 for &(tier, start, count) in &runs {
-                    let submeshes: Vec<u32> = kind.lods[tier].submeshes.iter().map(|sub| sub.index_count).collect();
-                    if submeshes.is_empty() || count == 0 {
+                    if count == 0 || kind.lods[tier].submeshes.is_empty() {
                         continue;
                     }
+                    let mut key = GroupKey::of(&block.spec, &look, variant, tier);
+                    if per_block {
+                        key.block = *block as *const ScatterInstances as usize;
+                    }
+                    let group = *by_key.entry(key).or_insert_with(|| {
+                        groups.push(cull::Group {
+                            submeshes: kind.lods[tier].submeshes.iter().map(|sub| sub.index_count).collect(),
+                        });
+                        merged.push(MergedGroup { model: block.spec.model.clone(), look, variant, tier, first_command: 0 });
+                        groups.len() - 1
+                    });
                     let Frame { origin, extent } = block.frame;
                     jobs.push(cull::Job {
                         parent: *parent,
                         origin,
                         extent,
-                        range: distance.max(0.0),
+                        range,
                         eye: [eye.x, eye.z],
                         lift: block.sphere.0,
                         radius: block.sphere.1,
                         page: gpu.slice.page(),
                         start: gpu.slice.start() + first + start,
                         count,
-                        submeshes,
+                        group,
                     });
-                    owners.push((index, variant, tier));
                 }
             }
         }
-        let culled = cull::run(current_pass(), view_projection, &planes, &jobs);
-        if culled.len() != jobs.len() {
+        let pass = current_pass();
+        let first_commands = if jobs.is_empty() {
+            Some(Vec::new())
+        } else {
+            cull::run(pass, view_projection, &planes, &jobs, &groups)
+        };
+        let Some(first_commands) = first_commands else {
+            return;
+        };
+        for (group, first_command) in merged.iter_mut().zip(first_commands) {
+            group.first_command = first_command;
+        }
+        for block in taken {
+            block.merged.set(Some(pass));
+        }
+        MERGED.with(|m| {
+            let mut m = m.borrow_mut();
+            m.pass = pass;
+            m.groups = merged;
+        });
+    }
+
+    /// Draw the groups culled for this pass (`cull_on_gpu`) with `lighting`,
+    /// by material: one indirect draw per group and submesh, for every
+    /// block of every chunk in it.
+    pub fn draw_merged(view_projection: &Matrix4<f32>, lighting: &Lighting) {
+        let pass = current_pass();
+        let groups = MERGED.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.pass != pass {
+                return Vec::new();
+            }
+            std::mem::take(&mut m.groups)
+        });
+        if groups.is_empty() {
             return;
         }
-        let pass = current_pass();
-        // Each block's runs, in one pass over the jobs (not one per block:
-        // blocks times jobs grew with every variant).
-        let mut by_block: Vec<Vec<CulledRun>> = vec![Vec::new(); blocks.len()];
-        for (&(owner, variant, tier), &job) in owners.iter().zip(&culled) {
-            by_block[owner].push((variant, tier, job));
+        let depth_only = depth_pass::is_active();
+        let pipeline = if depth_only { Pipeline::InstancedDepth } else { Pipeline::Instanced };
+        let shadow_pass = !crate::core::renderer::hdr::draws_to_view()
+            && !crate::core::renderer::ssao::in_depth_pass();
+        let desc = instanced_desc(merged_instance_layout());
+        let prepassed = !depth_only && gfx::pass_overrides().depth_less_equal;
+        let equal_desc = equal_of(&desc);
+        // (material key, group, submesh), drawn by material.
+        let mut items: Vec<(usize, usize, usize)> = Vec::new();
+        for (index, group) in groups.iter().enumerate() {
+            let kind = &group.model.variants[group.variant];
+            for (submesh, sub) in kind.lods[group.tier].submeshes.iter().enumerate() {
+                let key = kind.model.material(sub.material_index).map_or(0, |m| m as *const Material as usize);
+                items.push((key, index, submesh));
+            }
         }
-        for ((block, _), mut mine) in blocks.iter().zip(by_block) {
-            // By variant and tier, as `draw_lit` looks them up.
-            mine.sort_by_key(|run| (run.0, run.1));
-            if matches!(block.spec.range, ScatterRange::Detail { .. }) {
-                *block.culled.borrow_mut() = Some((pass, mine));
+        items.sort_by_key(|item| item.0);
+        let mut setup: Option<ProgramSetup> = None;
+        // (material key, group look) set up last.
+        let mut bound: Option<(usize, Look)> = None;
+        for &(key, index, submesh) in &items {
+            let group = &groups[index];
+            let kind = &group.model.variants[group.variant];
+            let sub = &kind.lods[group.tier].submeshes[submesh];
+            let fallback;
+            let material = match kind.model.material(sub.material_index) {
+                Some(material) => material,
+                None => {
+                    fallback = Material::standard();
+                    &fallback
+                }
+            };
+            if depth_only && shadow_pass && !material.shadows {
+                continue;
+            }
+            if key == 0 || bound != Some((key, group.look)) {
+                let (shader, desc) = if prepassed && material.is_cutout() {
+                    (material.program(Pipeline::InstancedPrepassed), &equal_desc)
+                } else {
+                    (material.program(pipeline), &desc)
+                };
+                let setup = setup.get_or_insert(ProgramSetup {
+                    view_projection,
+                    parent: Matrix4::from_scale(1.0),
+                    frame: Frame::UNIT,
+                    look: group.look,
+                    eye: lighting.camera_position,
+                    depth_only,
+                    in_pass: true,
+                    lighting,
+                    merged: true,
+                    current: None,
+                });
+                if setup.look != group.look {
+                    setup.look = group.look;
+                    setup.current = None;
+                }
+                setup.use_program(&shader, desc);
+                material.bind(&shader);
+                bound = Some((key, group.look));
+            }
+            sub.bind();
+            if !cull::bind(pass, 1) || !cull::draw(pass, group.first_command + submesh as u32) {
+                return;
             }
         }
     }
+
 }
 

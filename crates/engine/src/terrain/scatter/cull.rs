@@ -1,16 +1,30 @@
-//! Detail instances (grass) culled one by one on the GPU, once a pass.
+//! Scatter instances culled one by one on the GPU, once a pass, and drawn
+//! together across blocks.
 //!
 //! The CPU still culls and tiers the 16 m cells of instances as before
-//! (`ScatterInstances::runs`), and each run of cells it keeps becomes a
-//! job here. One compute dispatch then goes over every instance of every
-//! job and keeps what lies in the view and within the detail range (beyond
-//! it the vertex shader shrinks an instance to nothing): those are copied,
-//! packed as they are, into `visible`, and counted into the job's indirect
-//! draws (one per submesh of its tier). The draws then take only them.
+//! (`ScatterInstances::cell_runs`), and each run of cells it keeps becomes
+//! a job here. Jobs drawn with the same program set-up (the same layer,
+//! variant and tier: see `ScatterInstances::cull_on_gpu`) form a group.
+//! One compute dispatch then goes over every instance of every job and
+//! keeps what lies in the view and within the detail range (beyond it the
+//! vertex shader shrinks an instance to nothing): those are appended to
+//! their group's room in `visible`, unpacked once (the transform from the
+//! instance's model to the world, as the vertex shader would build it from
+//! the packed words and the block's frame, and the packed tail with its
+//! tint), and counted into the group's indirect draws (one per submesh of
+//! its tier). Each group is then one draw per submesh, however many blocks
+//! of however many chunks it came from, and no vertex unpacks its instance.
+//!
+//! In the depth prepass a group holds one block's jobs alone: drawn merged
+//! there, the same instances took half as long again on the GPU (see
+//! `ScatterInstances::cull_on_gpu`).
 //!
 //! The draws are the same as without (the same tier per cell, the same
 //! instances, the same shader), only with fewer instances that would not
-//! have shown: the picture does not change.
+//! have shown, in one draw instead of one per block: the picture does not
+//! change. The order within a draw does (a workgroup's kept instances of a
+//! group take their places together, but workgroups race), which nothing
+//! that scatter draws (opaque or cut out, never blended) can show.
 //!
 //! The dispatch comes first in the terrain's part of a pass (before the
 //! ground), where a Vulkan pass has usually not begun drawing, so it costs
@@ -32,7 +46,9 @@ const COMMANDS_SLOT: u32 = 14;
 const JOBS_SLOT: u32 = 15;
 
 const GROUP: u32 = 64;
-const WORDS: usize = 6;
+/// Words of a kept instance in `visible`: its transform's three rows, the
+/// packed tail (scale and tint) and two unused (see `merged_instance_layout`).
+pub(super) const WORDS: usize = 16;
 const COMMAND_BYTES: usize = std::mem::size_of::<gfx::DrawIndexedIndirect>();
 
 /// How much further than its box a swaying instance may reach (the wind
@@ -55,10 +71,11 @@ struct Job {
     vec4 extent;
     // x, z: the camera; y: the sphere's centre above the instance's base.
     vec4 eyeLift;
-    // First instance in the page, instances, first in `visible` (and the
-    // first thread of the job), first command.
+    // First instance in the page, instances, the job's first thread,
+    // its group's first command.
     uvec4 run;
-    // x: commands (submeshes of the tier).
+    // x: the group's commands (submeshes of the tier); y: the group's
+    // first place in `visible`.
     uvec4 more;
 };
 layout(std430, binding = 12) readonly buffer Source { uint source[]; };
@@ -66,8 +83,8 @@ layout(std430, binding = 13) writeonly buffer Visible { uint visible[]; };
 layout(std430, binding = 14) buffer Commands { uint commands[]; };
 layout(std430, binding = 15) readonly buffer Jobs {
     vec4 planes[6];
-    // Jobs; the end and the start of their threads (= of their room in
-    // `visible`): a dispatch covers one page's jobs. w: the depth
+    // Jobs; the end and the start of their threads: a dispatch covers one
+    // page's jobs. w: the depth
     // pyramid's levels (0: none, see `hiz`).
     uvec4 counts;
     // What the pyramid was made for: the view (relative to `viewOrigin`,
@@ -80,6 +97,35 @@ layout(std430, binding = 15) readonly buffer Jobs {
     Job jobs[];
 };
 layout(std430, binding = 11) readonly buffer Pyramid { float pyramid[]; };
+
+// As `unpackInstance` in `scatter_instanced_vertex.glsl` (and
+// `packed::matrix`): moved to its base, leaned onto its up vector, turned
+// about its upright axis and scaled.
+mat4 unpackInstance(uvec4 w, uvec2 tail, vec3 instanceOrigin, vec3 instanceExtent) {
+    vec2 xz = unpackUnorm2x16(w.x);
+    float y = unpackUnorm2x16(w.y).x;
+    vec3 base = instanceOrigin + vec3(xz.x, y, xz.y) * instanceExtent;
+    float yaw = float(w.y >> 16u) * (6.2831853 / 65536.0);
+    vec2 o = unpackSnorm2x16(w.z);
+    vec3 up = vec3(o.x, 1.0 - abs(o.x) - abs(o.y), o.y);
+    if (up.y < 0.0) {
+        vec2 s = vec2(o.x < 0.0 ? -1.0 : 1.0, o.y < 0.0 ? -1.0 : 1.0);
+        up.xz = (1.0 - abs(o.yx)) * s;
+    }
+    up = normalize(up);
+    vec4 q = up.y < -0.999999 ? vec4(1.0, 0.0, 0.0, 0.0) : normalize(vec4(up.z, 0.0, -up.x, 1.0 + up.y));
+    float qx = q.x, qy = q.y, qz = q.z, qw = q.w;
+    mat3 lean = mat3(
+        1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy + qz * qw), 2.0 * (qx * qz - qy * qw),
+        2.0 * (qx * qy - qz * qw), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz + qx * qw),
+        2.0 * (qx * qz + qy * qw), 2.0 * (qy * qz - qx * qw), 1.0 - 2.0 * (qx * qx + qy * qy));
+    float c = cos(yaw), s = sin(yaw);
+    mat3 turn = mat3(c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c);
+    vec2 sxy = unpackHalf2x16(w.w);
+    float sz = unpackHalf2x16(tail.x).x;
+    mat3 m = lean * turn * mat3(sxy.x, 0.0, 0.0, 0.0, sxy.y, 0.0, 0.0, 0.0, sz);
+    return mat4(vec4(m[0], 0.0), vec4(m[1], 0.0), vec4(m[2], 0.0), vec4(base, 1.0));
+}
 
 // Whether a sphere at `c` of radius `r` lies wholly behind the depth
 // prepass (`hiz`): its nearest point farther than the farthest depth of
@@ -130,52 +176,101 @@ bool hidden(vec3 c, float r) {
     }
 }
 
-void main() {
-    uint t = counts.z + gl_GlobalInvocationID.x;
-    if (t >= counts.y) {
-        return;
-    }
-    // The job whose threads `t` is among: the last that starts at or before it.
-    uint lo = 0u;
-    uint hi = counts.x - 1u;
-    while (lo < hi) {
-        uint mid = (lo + hi + 1u) / 2u;
-        if (jobs[mid].run.z <= t) {
-            lo = mid;
-        } else {
-            hi = mid - 1u;
-        }
-    }
-    uint i = t - jobs[lo].run.z;
-    uint from = (jobs[lo].run.x + i) * 6u;
+// Whether instance `i` of job `job` (`from`: its first word in `source`)
+// is drawn: within the detail range, in the view, not behind the prepass.
+bool kept(uint job, uint from) {
     uvec2 w = uvec2(source[from], source[from + 1u]);
     vec2 xz = unpackUnorm2x16(w.x);
     float y = unpackUnorm2x16(w.y).x;
-    vec3 base = jobs[lo].origin.xyz + vec3(xz.x, y, xz.y) * jobs[lo].extent.xyz;
-    vec3 pivot = (jobs[lo].parent * vec4(base, 1.0)).xyz;
-    float range = jobs[lo].origin.w;
-    if (range > 0.0 && distance(pivot.xz, jobs[lo].eyeLift.xz) >= range) {
-        return;
+    vec3 base = jobs[job].origin.xyz + vec3(xz.x, y, xz.y) * jobs[job].extent.xyz;
+    vec3 pivot = (jobs[job].parent * vec4(base, 1.0)).xyz;
+    float range = jobs[job].origin.w;
+    if (range > 0.0 && distance(pivot.xz, jobs[job].eyeLift.xz) >= range) {
+        return false;
     }
-    vec3 c = pivot + vec3(0.0, jobs[lo].eyeLift.y, 0.0);
-    float r = jobs[lo].extent.w;
+    vec3 c = pivot + vec3(0.0, jobs[job].eyeLift.y, 0.0);
+    float r = jobs[job].extent.w;
     for (int k = 0; k < 6; k++) {
         if (dot(planes[k].xyz, c) + planes[k].w < -r) {
-            return;
+            return false;
         }
     }
-    if (counts.w > 0u && hidden(c, r)) {
+    return !(counts.w > 0u && hidden(c, r));
+}
+
+// Each thread's group (its first command) when its instance is kept, else
+// none; and where the workgroup's kept instances of a group start.
+shared uint groupOf[64];
+shared uint firstOf[64];
+
+void main() {
+    uint t = counts.z + gl_GlobalInvocationID.x;
+    uint me = gl_LocalInvocationID.x;
+    uint job = 0u;
+    uint from = 0u;
+    bool keep = false;
+    if (t < counts.y) {
+        // The job whose threads `t` is among: the last that starts at or
+        // before it.
+        uint lo = 0u;
+        uint hi = counts.x - 1u;
+        while (lo < hi) {
+            uint mid = (lo + hi + 1u) / 2u;
+            if (jobs[mid].run.z <= t) {
+                lo = mid;
+            } else {
+                hi = mid - 1u;
+            }
+        }
+        job = lo;
+        from = (jobs[job].run.x + t - jobs[job].run.z) * 6u;
+        keep = kept(job, from);
+    }
+    // The kept instances of a group take their places together, one atomic
+    // per group and workgroup, in the order of their threads: neighbours
+    // (instances lie sorted by cell) stay neighbours in the draw, which
+    // keeps the depth tests of the pixels they cover close together.
+    uint command = keep ? jobs[job].run.w : 0xFFFFFFFFu;
+    groupOf[me] = command;
+    memoryBarrierShared();
+    barrier();
+    uint leader = me;
+    uint before = 0u;
+    if (keep) {
+        uint count = 0u;
+        for (uint j = 0u; j < 64u; j++) {
+            if (groupOf[j] == command) {
+                if (j < me) {
+                    before += 1u;
+                    leader = min(leader, j);
+                }
+                count += 1u;
+            }
+        }
+        if (leader == me) {
+            firstOf[me] = atomicAdd(commands[command * 5u + 1u], count);
+            for (uint k = 1u; k < jobs[job].more.x; k++) {
+                atomicAdd(commands[(command + k) * 5u + 1u], count);
+            }
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+    if (!keep) {
         return;
     }
-    uint command = jobs[lo].run.w;
-    uint slot = atomicAdd(commands[command * 5u + 1u], 1u);
-    for (uint k = 1u; k < jobs[lo].more.x; k++) {
-        atomicAdd(commands[(command + k) * 5u + 1u], 1u);
+    uint to = (jobs[job].more.y + firstOf[leader] + before) * 16u;
+    uvec4 words = uvec4(source[from], source[from + 1u], source[from + 2u], source[from + 3u]);
+    uvec2 tail = uvec2(source[from + 4u], source[from + 5u]);
+    mat4 m = jobs[job].parent * unpackInstance(words, tail, jobs[job].origin.xyz, jobs[job].extent.xyz);
+    // The transform's rows (its last is 0, 0, 0, 1), then the tail.
+    for (uint r = 0u; r < 3u; r++) {
+        for (uint k = 0u; k < 4u; k++) {
+            visible[to + r * 4u + k] = floatBitsToUint(m[k][r]);
+        }
     }
-    uint to = (jobs[lo].run.z + slot) * 6u;
-    for (uint k = 0u; k < 6u; k++) {
-        visible[to + k] = source[from + k];
-    }
+    visible[to + 12u] = tail.x;
+    visible[to + 13u] = tail.y;
 }
 "#;
 
@@ -194,15 +289,16 @@ pub(super) struct Job {
     /// First instance in the page and how many.
     pub start: u32,
     pub count: u32,
-    /// Index count of each submesh of the tier drawn.
+    /// The group it is drawn with (an index into `run`'s groups).
+    pub group: usize,
+}
+
+/// Jobs drawn together (see the module): the index count of each submesh
+/// of their tier.
+pub(super) struct Group {
     pub submeshes: Vec<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Culled {
-    /// The first of the job's commands (one per submesh).
-    pub command: u32,
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -294,29 +390,58 @@ fn create() -> Option<Gpu> {
 
 /// Cull `jobs` for the pass `pass` seen with `view_projection` (whose
 /// planes are `planes`): out of the view, and, in the camera's shading
-/// pass, behind the depth prepass (`hiz`). What each job draws, in order.
-/// Empty where the GPU cannot (`available`).
-pub(super) fn run(pass: u64, view_projection: &Matrix4<f32>, planes: &[Vector4<f32>; 6], jobs: &[Job]) -> Vec<Culled> {
+/// pass, behind the depth prepass (`hiz`). Each group's first command
+/// (`draw` takes it), in order; `None` where the GPU cannot (`available`).
+pub(super) fn run(
+    pass: u64,
+    view_projection: &Matrix4<f32>,
+    planes: &[Vector4<f32>; 6],
+    jobs: &[Job],
+    groups: &[Group],
+) -> Option<Vec<u32>> {
     if jobs.is_empty() || !available() {
-        return Vec::new();
+        return None;
     }
     STATE.with(|state| {
         let mut state = state.borrow_mut();
         state.pass = pass;
         let Some(Some(gpu)) = state.gpu.as_mut() else {
-            return Vec::new();
+            return None;
         };
+        // Each group's room in `visible` (as many as its jobs have) and
+        // its commands (one per submesh), all instances of each counted
+        // in by the shader.
+        let mut room = vec![0u32; groups.len()];
+        for job in jobs {
+            room[job.group] += job.count;
+        }
+        let mut first_commands = Vec::with_capacity(groups.len());
+        let mut group_starts = Vec::with_capacity(groups.len());
+        let mut commands: Vec<gfx::DrawIndexedIndirect> = Vec::new();
+        let mut total = 0u32;
+        for (group, &instances) in groups.iter().zip(&room) {
+            first_commands.push(commands.len() as u32);
+            group_starts.push(total);
+            for &index_count in &group.submeshes {
+                commands.push(gfx::DrawIndexedIndirect {
+                    index_count,
+                    instance_count: 0,
+                    first_index: 0,
+                    base_vertex: 0,
+                    first_instance: total,
+                });
+            }
+            total += instances;
+        }
         // A dispatch reads one page: the jobs of each page together.
         let mut pages: Vec<usize> = jobs.iter().map(|job| job.page).collect();
         pages.sort_unstable();
         pages.dedup();
-        let mut culled = vec![Culled { command: 0 }; jobs.len()];
-        let mut commands: Vec<gfx::DrawIndexedIndirect> = Vec::new();
         let mut job_bytes: Vec<u8> = Vec::new();
         // (offset of the page's header and jobs in `job_bytes`, their
         // size, threads).
         let mut batches: Vec<(usize, usize, u32)> = Vec::new();
-        let mut visible = 0u32;
+        let mut threads = 0u32;
         // Binds the pyramid where there is one.
         let hiz = hiz::bind_for(view_projection);
         let header = Header::new(planes, hiz.as_ref());
@@ -328,38 +453,27 @@ pub(super) fn run(pass: u64, view_projection: &Matrix4<f32>, planes: &[Vector4<f
             }
             let at = job_bytes.len();
             job_bytes.extend_from_slice(as_bytes(std::slice::from_ref(&header)));
-            let first = visible;
+            let first = threads;
             let mut count = 0u32;
-            for (index, job) in jobs.iter().enumerate().filter(|(_, job)| job.page == page) {
-                let command = commands.len() as u32;
-                culled[index] = Culled { command };
-                for &index_count in &job.submeshes {
-                    commands.push(gfx::DrawIndexedIndirect {
-                        index_count,
-                        instance_count: 0,
-                        first_index: 0,
-                        base_vertex: 0,
-                        first_instance: visible,
-                    });
-                }
+            for job in jobs.iter().filter(|job| job.page == page) {
+                let group = job.group;
                 let gpu_job = GpuJob {
                     parent: job.parent.into(),
                     origin: [job.origin[0], job.origin[1], job.origin[2], if job.range > 0.0 { job.range + RANGE_MARGIN } else { 0.0 }],
                     extent: [job.extent[0], job.extent[1], job.extent[2], job.radius],
                     eye_lift: [job.eye[0], job.lift, job.eye[1], 0.0],
-                    run: [job.start, job.count, visible, command],
-                    more: [job.submeshes.len() as u32, 0, 0, 0],
+                    run: [job.start, job.count, threads, first_commands[group]],
+                    more: [groups[group].submeshes.len() as u32, group_starts[group], 0, 0],
                 };
                 job_bytes.extend_from_slice(as_bytes(std::slice::from_ref(&gpu_job)));
-                // A job's threads and its room in `visible` run in step.
-                visible += job.count;
+                threads += job.count;
                 count += 1;
             }
             let counts_at = at + std::mem::offset_of!(Header, counts);
-            job_bytes[counts_at..counts_at + 12].copy_from_slice(as_bytes(&[count, visible, first]));
-            batches.push((at, job_bytes.len() - at, visible - first));
+            job_bytes[counts_at..counts_at + 12].copy_from_slice(as_bytes(&[count, threads, first]));
+            batches.push((at, job_bytes.len() - at, threads - first));
         }
-        let needed = visible as usize * WORDS * 4;
+        let needed = total as usize * WORDS * 4;
         if gpu.visible.size() < needed {
             gpu.visible = gfx::Buffer::new(
                 gfx::BufferUsage::STORAGE | gfx::BufferUsage::VERTEX,
@@ -376,15 +490,13 @@ pub(super) fn run(pass: u64, view_projection: &Matrix4<f32>, planes: &[Vector4<f
             gfx::bind_storage_range(JOBS_SLOT, &gpu.jobs, at, size);
             gfx::dispatch(&gpu.program, [threads.div_ceil(GROUP), 1, 1]);
         }
-        culled
+        Some(first_commands)
     })
 }
 
-/// Draw submesh `submesh` of a job culled in pass `pass` (see `run`), with
-/// the pipeline, material and vertex buffers set up: the culled instances
-/// as instance buffer `slot`. False if the pass's cull is gone (then draw
-/// as without).
-pub(super) fn draw(pass: u64, culled: Culled, submesh: u32, slot: u32) -> bool {
+/// Make the culled instances of pass `pass` (see `run`) instance buffer
+/// `slot`. False if the pass's cull is gone.
+pub(super) fn bind(pass: u64, slot: u32) -> bool {
     STATE.with(|state| {
         let state = state.borrow();
         let Some(Some(gpu)) = state.gpu.as_ref() else {
@@ -394,8 +506,22 @@ pub(super) fn draw(pass: u64, culled: Culled, submesh: u32, slot: u32) -> bool {
             return false;
         }
         gfx::set_vertex_buffer(slot, &gpu.visible, 0, (WORDS * 4) as u32);
-        let offset = (culled.command + submesh) as usize * COMMAND_BYTES;
-        gfx::draw_indexed_indirect(&gpu.commands, offset, 1, COMMAND_BYTES as u32);
+        true
+    })
+}
+
+/// Draw command `command` of pass `pass` (a group's first, see `run`, plus
+/// the submesh), with the pipeline, material and buffers set up (`bind`).
+pub(super) fn draw(pass: u64, command: u32) -> bool {
+    STATE.with(|state| {
+        let state = state.borrow();
+        let Some(Some(gpu)) = state.gpu.as_ref() else {
+            return false;
+        };
+        if state.pass != pass {
+            return false;
+        }
+        gfx::draw_indexed_indirect(&gpu.commands, command as usize * COMMAND_BYTES, 1, COMMAND_BYTES as u32);
         true
     })
 }
@@ -421,6 +547,18 @@ pub(super) mod tests {
                 gfx::read_buffer_later(&gpu.visible, 0, instances * WORDS * 4),
             )
         })
+    }
+
+    #[test]
+    fn the_unpacking_is_the_vertex_shaders() {
+        // The same body as `unpackInstance` there.
+        let vertex = include_str!("scatter_instanced_vertex.glsl");
+        let body = |source: &str| -> String {
+            let start = source.find("    vec2 xz = unpackUnorm2x16(w.x);").unwrap();
+            let end = start + source[start..].find("return mat4").unwrap();
+            source[start..end].lines().map(str::trim).filter(|l| !l.starts_with("//")).collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!(body(SHADER), body(vertex));
     }
 
     #[test]

@@ -1106,8 +1106,9 @@ impl Terrain {
         }
     }
 
-    /// Cull the chunks' detail scatter (grass) on the GPU for this pass,
-    /// before anything of it draws (see `ScatterInstances::cull_on_gpu`).
+    /// Cull the chunks' scatter on the GPU for this pass, before anything of
+    /// it draws, into groups drawn together at the end of `render` (see
+    /// `ScatterInstances::cull_on_gpu`).
     fn cull_scatter(&self, scene: &Scene, entity: &Entity, view_projection: &Matrix4<f32>, transform: &Matrix4<f32>) {
         if exposure::in_ground_pass() || crate::core::renderer::raytracing::collecting() {
             return;
@@ -1120,9 +1121,7 @@ impl Terrain {
             let parent = transform * child.local_transform();
             for component in child.components() {
                 if let Some(instances) = component.as_any().downcast_ref::<ScatterInstances>() {
-                    if instances.detail_cell().is_some() {
-                        blocks.push((instances, parent));
-                    }
+                    blocks.push((instances, parent));
                 }
             }
         }
@@ -1491,6 +1490,11 @@ impl Component for Terrain {
                     self.far_scatter.draw(view_projection, &lighting, eye);
                 }
             }
+        }
+        // The chunks' scatter culled above, every block of a group in one
+        // draw (the blocks themselves draw nothing more in this pass).
+        if let Some(lighting) = Lighting::from_scene(scene) {
+            ScatterInstances::draw_merged(view_projection, &lighting);
         }
     }
 

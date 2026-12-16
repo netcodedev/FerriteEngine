@@ -328,13 +328,13 @@ pub(super) mod tests {
             page: slice.page(),
             start: slice.start(),
             count: instances.len() as u32,
-            submeshes: vec![3],
+            group: 0,
         };
         SHADING.with(|s| s.set(true));
         let planes = crate::core::view_frustum::ViewFrustum::planes(&view_projection);
-        let culled = cull::run(7, &view_projection, &planes, &[job]);
+        let culled = cull::run(7, &view_projection, &planes, &[job], &[cull::Group { submeshes: vec![3] }]);
         SHADING.with(|s| s.set(false));
-        assert_eq!(culled.len(), 1);
+        assert_eq!(culled, Some(vec![0]));
         let (commands, visible) = cull::tests::read_later(instances.len());
         gfx::end_frame();
         window.swap_buffers();
@@ -368,12 +368,16 @@ pub(super) mod tests {
         let words: Vec<u32> = got_commands.expect("commands").chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
         let kept = words[1] as usize;
         assert_eq!(kept, hidden.iter().filter(|h| !**h).count());
-        let visible: Vec<u32> = got_visible.expect("visible").chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
-        let mut kept_words: Vec<[u32; 2]> = (0..kept).map(|i| [visible[i * 6], visible[i * 6 + 1]]).collect();
-        kept_words.sort_unstable();
-        for (instance, hidden) in instances.iter().zip(&hidden) {
-            let found = kept_words.binary_search(&[instance[0], instance[1]]).is_ok();
-            assert_eq!(found, !hidden, "{instance:?}");
+        let visible: Vec<f32> = got_visible.expect("visible").chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        // Each kept instance unpacked: its transform's rows, the translation
+        // in their last column (the base it stands on).
+        let words = cull::WORDS;
+        let kept_at: Vec<[f32; 3]> =
+            (0..kept).map(|i| [visible[i * words + 3], visible[i * words + 7], visible[i * words + 11]]).collect();
+        for (placement, hidden) in placements.iter().zip(&hidden) {
+            let p = placement.position;
+            let found = kept_at.iter().any(|k| (0..3).all(|a| (k[a] - p[a]).abs() < 0.01));
+            assert_eq!(found, !hidden, "{p:?}");
         }
         eprintln!("{kept} of {} kept, pyramid of {} levels as expected", instances.len(), levels.len());
     }

@@ -8,6 +8,14 @@ layout (location = 3) in uvec4 instanceWords;
 layout (location = 4) in uvec2 instanceTail;
 uniform vec3 instanceOrigin;
 uniform vec3 instanceExtent;
+// Culled on the GPU and drawn together across blocks (`cull`,
+// `scatterMerged` 1): each instance comes unpacked, the rows of its
+// transform to the world (parent included) at 5, 6 and 8, its packed tail
+// at 4 as above; the words at 3 and the frame uniforms are not read.
+layout (location = 5) in vec4 instanceRow0;
+layout (location = 6) in vec4 instanceRow1;
+layout (location = 8) in vec4 instanceRow2;
+uniform int scatterMerged;
 // RGBA, 8 bits each (white where the file has none).
 layout (location = 7) in uint vertexColor;
 
@@ -26,7 +34,9 @@ invariant gl_Position;
 // The instance's transform, as `Placement::matrix` builds it: moved to
 // its base, leaned from upright onto its up vector (the shortest arc),
 // turned about its own upright axis and scaled.
-mat4 unpackInstance(uvec4 w, uvec2 tail) {
+// The box's origin and extent come as arguments (the uniforms', or the
+// merged job's frame), named as the uniforms they hide.
+mat4 unpackInstance(uvec4 w, uvec2 tail, vec3 instanceOrigin, vec3 instanceExtent) {
     vec2 xz = unpackUnorm2x16(w.x);
     float y = unpackUnorm2x16(w.y).x;
     vec3 base = instanceOrigin + vec3(xz.x, y, xz.y) * instanceExtent;
@@ -58,8 +68,12 @@ mat4 unpackInstance(uvec4 w, uvec2 tail) {
 // the vertices (the wind among others).
 void main() {
     Tint = vec3(unpackHalf2x16(instanceTail.x).y, unpackHalf2x16(instanceTail.y));
-    mat4 instanceMat = unpackInstance(instanceWords, instanceTail);
-    mat4 modelTransform = parentTransform * instanceMat;
+    mat4 modelTransform;
+    if (scatterMerged == 1) {
+        modelTransform = transpose(mat4(instanceRow0, instanceRow1, instanceRow2, vec4(0.0, 0.0, 0.0, 1.0)));
+    } else {
+        modelTransform = parentTransform * unpackInstance(instanceWords, instanceTail, instanceOrigin, instanceExtent);
+    }
     vec3 pivot = (modelTransform * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
     float shrink = 1.0;
     if (detailFade.z > 0.0) {

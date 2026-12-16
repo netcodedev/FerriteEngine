@@ -339,6 +339,49 @@ game's) and from rapier's broad-phase optimizer, which runs inline in
 the step that removed colliders. What is left per draw is mostly the
 driver's command recording and the lit programs' many descriptors.
 
+### Scatter draws merged across blocks (2026-12-16)
+
+Measured before in the editor (village view, High, Vulkan, RTX 4070 Ti):
+5900 draws a frame, 4700 of them scatter (2348 per pass, depth prepass
+and shading): 1404 landscape runs (trees, bushes, rocks; culled per cell
+on the CPU, drawn directly) and 928 detail jobs (grass; culled per
+instance on the GPU, drawn indirectly), each block of each chunk on its
+own. Every such draw set the block's `parentTransform`,
+`instanceOrigin`, `instanceExtent`, uploaded the program's whole params
+block (1.2 MB a frame) and bound it. Main thread 89 % busy, ~25 % of it
+recording draws.
+
+As built (`terrain/scatter/cull.rs`, `ScatterInstances::cull_on_gpu`
+and `draw_merged`):
+- `Terrain::cull_scatter` hands every scatter block, landscape too, to
+  the GPU cull at the start of the terrain's part of a pass. Its jobs
+  (the CPU's runs of cells, tiered as before) form groups: everything
+  drawn with the same program set-up (the layer's model, its look: range,
+  fade, fade mode, wind, normals-up; the variant and the tier). Each
+  group has one room in `visible` and one indirect command per submesh.
+- The cull shader writes each kept instance unpacked: the three rows of
+  its transform to the world (parent included) and the packed tail (16
+  words). The vertex shader reads those (`scatterMerged` 1, locations 5,
+  6, 8 and 4) instead of unpacking the six packed words per vertex. A
+  workgroup's kept instances of a group take their places together, one
+  atomic per group, so neighbours stay neighbours in the draw.
+- The terrain draws the groups at the end of its part of the pass, by
+  material; the blocks culled into them draw nothing more in that pass.
+  Anything not culled (ray tracing collection, ground maps, previews, no
+  compute) draws as before.
+- In the depth prepass a group holds one block alone. Merged there, the
+  same instances (checked by reading the counts back) took 1.3 ms
+  instead of 0.85: not their order (near to far, trees or grass first,
+  distance bands, the cell order kept), not their size (a 128-byte
+  stride costs the same), only the size of the draws, which a group per
+  block avoids. The shading and shadow passes, cheap per pixel (`EQUAL`
+  after the prepass), take the groups whole.
+
+Result at the village view: draws 5900 → ~3600 a frame (scatter in the
+shading pass 2348 → 275), render CPU 7.5–8.3 → 5.1–5.5 ms, GPU 7.4–7.6
+→ 7.7–7.9 ms, frame 8.7–9.1 → 8.1–8.3 ms. Screenshots before and after
+differ only by clouds and wind; the GL backend draws the same.
+
 ## Verification
 
 - `cargo test` (engine, scripts) green at every commit.
